@@ -24,7 +24,7 @@ const answer = { suggestions: [{ target: null, category: 'skills', title: 'На�
     evidence: [{ messageId: 0, quote: 'Мать научила меня зашивать раны.' }] }] };
 const modules = {
     '/scripts/extensions.js': 'export const getContext = () => window.fixture.ctx;',
-    '/script.js': 'export const eventSource=window.fixture.events; export const event_types=window.fixture.types; export const isGenerating=()=>false; export const saveSettingsDebounced=()=>localStorage.setItem("fixtureSettings",JSON.stringify(window.fixture.ctx.extensionSettings));',
+    '/script.js': 'export const eventSource=window.fixture.events; export const event_types=window.fixture.types; export const isGenerating=()=>Boolean(window.fixture.generating); export const saveSettingsDebounced=()=>localStorage.setItem("fixtureSettings",JSON.stringify(window.fixture.ctx.extensionSettings));',
     '/scripts/personas.js': 'export let user_avatar="aya.png"; export const getOrCreatePersonaDescriptor=()=>window.fixture.power.persona_descriptions[user_avatar]; export function setPersonaDescription(){}',
     '/scripts/power-user.js': 'export const power_user=window.fixture.power;',
     '/scripts/user.js': 'export const getCurrentUserHandle=()=>"fixture-account";',
@@ -38,7 +38,7 @@ body{margin:0;background:#181a1d;color:#eeeae2;font:16px/1.5 "Segoe UI",sans-ser
 </style><link rel="stylesheet" href="/scripts/extensions/third-party/BB-Persona-Weaver/style.css"></head><body><div id="extensions_settings2"></div><div id="extensionsMenu"></div><button id="extensionsMenuButton">Меню</button><div id="chat"><div class="mes" mesid="0">Мать научила меня зашивать раны.</div></div><script>
 const listeners=new Map();
 window.fixture={calls:0,profileCalls:0,answer:${JSON.stringify(answer)},profiles:[{id:'text',name:'Текстовый профиль',model:'fixture-text'}],
-types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',GENERATION_ENDED:'generation_ended',MESSAGE_SWIPED:'message_swiped',MESSAGE_DELETED:'message_deleted',MORE_MESSAGES_LOADED:'more_messages_loaded'},
+types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',GENERATION_STARTED:'generation_started',GENERATION_ENDED:'generation_ended',MESSAGE_SWIPED:'message_swiped',MESSAGE_DELETED:'message_deleted',MORE_MESSAGES_LOADED:'more_messages_loaded'},
 events:{on(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).push(fn)},async emit(type,...args){for(const fn of listeners.get(type)||[])await fn(...args)},removeListener(){}},
 power:{persona_description_lorebook:'Канон',persona_description:'Краткое ядро.',reasoning:{},persona_descriptions:{'aya.png':{lorebook:'Канон'}}},
 ctx:{chat:[{mes:'Мать научила меня зашивать раны.',is_user:true,name:'Ая'},{mes:'Она взяла иглу.',name:'Рассказчик',swipe_id:0}],chatMetadata:{integrity:'fixture-a'},characters:[{avatar:'npc.png'}],characterId:0,groupId:null,name1:'Ая',mainApi:'openai',onlineStatus:'connected',maxContext:32000,
@@ -187,6 +187,29 @@ try {
     await runBoundaryAnalysis.click();
     await boundaryPage.getByText('Проанализирован · 2/2', { exact: true }).waitFor();
     assert.equal(await boundaryPage.evaluate(() => fixture.calls), 3);
+    await boundaryPage.keyboard.press('Escape');
+    await boundaryPage.evaluate(async () => {
+        fixture.generating = true;
+        fixture.ctx.chat.push({ mes: '' });
+        document.querySelector('#chat').insertAdjacentHTML('beforeend', '<div class="mes" mesid="2"><div class="mes_block"></div></div>');
+        await fixture.events.emit(fixture.types.GENERATION_STARTED, 'normal', {}, false);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const checkedAt = id => boundaryPage.locator(`.mes[mesid="${id}"] .pc-scan-boundary`).filter({ hasText: 'Проверено до этого сообщения' });
+    assert.equal(await checkedAt(1).count(), 1, 'Starting the next generation leaves the boundary at the scanned message');
+    await boundaryPage.evaluate(async () => {
+        fixture.generating = false;
+        fixture.ctx.chat[2].mes = 'Она убрала иглу.';
+        await fixture.events.emit(fixture.types.MESSAGE_RECEIVED, 2);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.equal(await checkedAt(1).count(), 1, 'Receiving an unscanned reply leaves the boundary and its caption in place');
+    assert.equal(await boundary.count(), 1);
+    await boundaryMenu.click();
+    await nextRange.click();
+    await runBoundaryAnalysis.click();
+    await checkedAt(2).waitFor();
+    assert.equal(await checkedAt(1).count(), 0);
     await boundaryPage.getByRole('button', { name: 'Настройки', exact: true }).click();
     await boundaryPage.getByText('Отображение в чате', { exact: true }).click();
     await boundaryPage.getByRole('checkbox', { name: 'Показывать границы анализа Persona Weaver' }).uncheck();

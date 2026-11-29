@@ -200,7 +200,6 @@ async function renderScanBoundaries(revision) {
     const chatElement = document.getElementById('chat');
     if (!chatElement) return;
     let targets = [];
-    let after = false;
     try {
         if (settings().showScanBoundary === true && getContext().chat.length) {
             const context = capture();
@@ -210,19 +209,30 @@ async function renderScanBoundaries(revision) {
                 const sources = selectSources(context.chat, 0, context.chat.length - 1, { allowEmpty: true });
                 const coverage = rangeCoverage(context.chat, sources, state.runs);
                 const changed = new Set(coverage.changedIds);
-                if (coverage.covered || changed.size) {
-                    const gaps = unprocessedRanges(sources, new Set(coverage.ids));
-                    const lastVisible = context.chat.findLastIndex(message => message && !message.is_system);
-                    after = !gaps.length && !isGenerating() && sources.at(-1)?.id === lastVisible;
-                    targets = after ? [[lastVisible, 'Проверено до этого сообщения']] : gaps.map(gap =>
-                        [gap[0].id, gap.some(source => changed.has(source.id)) ? 'Участок для повторного анализа' : 'Необработанный участок']);
+                const covered = new Set(coverage.ids);
+                const tail = context.chat.at(-1);
+                if (changed.size) {
+                    targets = unprocessedRanges(sources, covered).flatMap(gap => {
+                        const firstChanged = gap.find(source => changed.has(source.id));
+                        return firstChanged ? [[firstChanged.id, 'Участок для повторного анализа', false]] : [];
+                    });
+                }
+                if (coverage.covered && !(tail?.swipes?.length && tail.swipe_id >= tail.swipes.length)) {
+                    const lastCovered = sources.findLastIndex(source => covered.has(source.id));
+                    const id = sources[lastCovered].id;
+                    if (!coverage.changedIds.some(changedId => changedId > id)) {
+                        const label = lastCovered + 1 === coverage.covered
+                            ? 'Проверено до этого сообщения'
+                            : 'Последнее проверенное сообщение';
+                        targets.push([id, label, true]);
+                    }
                 }
             }
         }
     } catch { /* Chats without a persona or an available journal have no markers. */ }
     if (revision !== boundaryRevision) return;
     chatElement.querySelectorAll('.pc-scan-boundary').forEach(marker => marker.remove());
-    for (const [id, label] of targets) {
+    for (const [id, label, after] of targets) {
         const block = chatElement.querySelector(`.mes[mesid="${id}"] > .mes_block`);
         if (!block) continue;
         const marker = document.createElement('div');

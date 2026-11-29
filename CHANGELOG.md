@@ -4,6 +4,10 @@
 
 ## Русский
 
+### Стабильная граница анализа — 29 ноября 2026 (без изменения версии)
+
+- При появлении новой реплики пунктир «Проверено до этого сообщения» остаётся после последней проверенной реплики. Граница перемещается после успешного скана нового сообщения.
+
 ### Зачёт анализа и журнал между вкладками — 29 ноября 2026 (без изменения версии)
 
 - После удаления или реролла неизменённые сообщения сохраняют зачёт. Если ответ модели пришёл после изменения источников, Weaver отбрасывает результат и продолжает автоанализ.
@@ -80,6 +84,10 @@
 - Защита от применения устаревших результатов после смены чата или изменения исходных сообщений.
 
 ## English
+
+### Stable analysis boundary — November 29, 2026 (no version change)
+
+- The “Checked up to this message” divider stays after the last checked reply when a new reply appears. The divider advances once the new message has been successfully analyzed.
 
 ### Analysis coverage and the shared tab journal — November 29, 2026 (no version change)
 
