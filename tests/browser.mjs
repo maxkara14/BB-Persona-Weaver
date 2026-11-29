@@ -24,7 +24,7 @@ const answer = { suggestions: [{ target: null, category: 'skills', title: 'На�
     evidence: [{ messageId: 0, quote: 'Мать научила меня зашивать раны.' }] }] };
 const modules = {
     '/scripts/extensions.js': 'export const getContext = () => window.fixture.ctx;',
-    '/script.js': 'export const eventSource=window.fixture.events; export const event_types=window.fixture.types; export const isGenerating=()=>Boolean(window.fixture.generating); export const saveSettingsDebounced=()=>localStorage.setItem("fixtureSettings",JSON.stringify(window.fixture.ctx.extensionSettings));',
+    '/script.js': 'export const eventSource=window.fixture.events; export const event_types=window.fixture.types; export const isGenerating=()=>Boolean(window.fixture.generating); export let streamingProcessor=null; window.fixture.setStreamingProcessor=value=>{streamingProcessor=value;}; export const saveSettingsDebounced=()=>localStorage.setItem("fixtureSettings",JSON.stringify(window.fixture.ctx.extensionSettings));',
     '/scripts/personas.js': 'export let user_avatar="aya.png"; export const getOrCreatePersonaDescriptor=()=>window.fixture.power.persona_descriptions[user_avatar]; export function setPersonaDescription(){}',
     '/scripts/power-user.js': 'export const power_user=window.fixture.power;',
     '/scripts/user.js': 'export const getCurrentUserHandle=()=>"fixture-account";',
@@ -39,7 +39,7 @@ body{margin:0;background:#181a1d;color:#eeeae2;font:16px/1.5 "Segoe UI",sans-ser
 const listeners=new Map();
 window.fixture={calls:0,profileCalls:0,answer:${JSON.stringify(answer)},profiles:[{id:'text',name:'Текстовый профиль',model:'fixture-text'}],
 types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',GENERATION_STARTED:'generation_started',GENERATION_ENDED:'generation_ended',MESSAGE_SWIPED:'message_swiped',MESSAGE_DELETED:'message_deleted',MORE_MESSAGES_LOADED:'more_messages_loaded'},
-events:{on(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).push(fn)},async emit(type,...args){for(const fn of listeners.get(type)||[])await fn(...args)},removeListener(){}},
+events:{on(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).push(fn)},makeFirst(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).unshift(fn)},async emit(type,...args){for(const fn of listeners.get(type)||[])await fn(...args)},removeListener(){}},
 power:{persona_description_lorebook:'Канон',persona_description:'Краткое ядро.',reasoning:{},persona_descriptions:{'aya.png':{lorebook:'Канон'}}},
 ctx:{chat:[{mes:'Мать научила меня зашивать раны.',is_user:true,name:'Ая'},{mes:'Она взяла иглу.',name:'Рассказчик',swipe_id:0}],chatMetadata:{integrity:'fixture-a'},characters:[{avatar:'npc.png'}],characterId:0,groupId:null,name1:'Ая',mainApi:'openai',onlineStatus:'connected',maxContext:32000,
 extensionSettings:JSON.parse(localStorage.getItem('fixtureSettings')||'{}'),getCurrentChatId:()=> 'Дорога на север', getRequestHeaders:()=>({'Content-Type':'application/json'}),getTokenCountAsync:async()=>550,extractMessageFromData:data=>data.choices[0].message.content,
@@ -76,6 +76,42 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, process.env.PERSONA_CANON_HTTP_IP ? '0.0.0.0' : '127.0.0.1', resolve));
 const browser = await firefox.launch({ headless: true, ...(process.env.PERSONA_CANON_FIREFOX ? { executablePath: process.env.PERSONA_CANON_FIREFOX } : {}) });
 try {
+    const failedReply = await browser.newPage();
+    await failedReply.goto(`http://127.0.0.1:${server.address().port}`);
+    await failedReply.evaluate(async () => {
+        fixture.ctx.extensionSettings['Persona-Canon'] = { autoEnabled: true, autoMessages: 10 };
+        fixture.ctx.chat = Array.from({ length: 10 }, (_, id) => ({ mes: `Message ${id}` }));
+        fixture.answer = { status: 'no_changes', reason: 'No new facts.', suggestions: [] };
+        const { events, types } = fixture;
+        await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
+        await events.emit(types.GENERATION_ENDED, fixture.ctx.chat.length);
+        await events.emit(types.MESSAGE_RECEIVED, 10, 'normal');
+        await events.emit(types.MESSAGE_DELETED, 10);
+    });
+    await failedReply.waitForTimeout(1200);
+    assert.equal(await failedReply.evaluate(() => fixture.calls), 0, 'A proxy failure before reply #10 must not scan #0–9');
+    await failedReply.evaluate(async () => {
+        const { events, types } = fixture;
+        await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
+        fixture.ctx.chat.push({ mes: 'Partial reply' });
+        fixture.setStreamingProcessor({ messageId: 10, isStopped: true });
+        await events.emit(types.GENERATION_ENDED, fixture.ctx.chat.length);
+        fixture.setStreamingProcessor(null);
+        await events.emit(types.MESSAGE_RECEIVED, 10, 'normal');
+    });
+    await failedReply.waitForTimeout(1200);
+    assert.equal(await failedReply.evaluate(() => fixture.calls), 0, 'A failed stream must not trigger a scan even when it published partial text');
+    await failedReply.evaluate(async () => {
+        const { events, types } = fixture;
+        await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
+        fixture.ctx.chat[10].mes = 'A successful reply';
+        await events.emit(types.MESSAGE_RECEIVED, 10, 'normal');
+        await events.emit(types.GENERATION_ENDED, fixture.ctx.chat.length);
+    });
+    await failedReply.waitForFunction(() => fixture.notices.some(notice => notice.title.includes('Автоанализ завершён')));
+    assert.equal(await failedReply.evaluate(() => fixture.calls), 1);
+    await failedReply.close();
+
     const shared = await browser.newContext();
     try {
         const tabs = await Promise.all([shared.newPage(), shared.newPage()]);
@@ -450,7 +486,7 @@ try {
             });
         };
     });
-    await page.evaluate(() => fixture.events.emit('message_received'));
+    await page.evaluate(() => fixture.events.emit('message_received', 1, 'normal'));
     await page.waitForFunction(() => fixture.calls === 1 && fixture.resolveAnalysis);
     await page.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
     await page.locator('.pc-activity').getByText('Автоанализ', { exact: false }).waitFor();
@@ -507,7 +543,7 @@ try {
     await page.getByLabel('Автоматический анализ', { exact: true }).check();
     await page.getByRole('button', { name: 'Закрыть', exact: true }).click();
     const beforeCancelledWrites = writes;
-    await page.evaluate(() => fixture.events.emit('message_received'));
+    await page.evaluate(() => fixture.events.emit('message_received', 1, 'normal'));
     await page.waitForFunction(() => fixture.calls === 2);
     await page.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
     await page.locator('.pc-activity').getByText('Автоанализ', { exact: false }).waitFor();
@@ -544,10 +580,10 @@ try {
     });
     await page.getByRole('button',{name:'Закрыть',exact:true}).click();
     const beforeAutoPartialWrites=writes;
-    await page.evaluate(()=>fixture.events.emit('message_received'));
+    await page.evaluate(()=>fixture.events.emit('message_received', 1, 'normal'));
     await page.waitForFunction(()=>fixture.notices.some(n=>n.message.includes('Сохранено записей: 1')));
     assert.equal(writes,beforeAutoPartialWrites+1);
-    await page.evaluate(()=>fixture.events.emit('message_received'));
+    await page.evaluate(()=>fixture.events.emit('message_received', 1, 'normal'));
     await page.waitForTimeout(1300);
     assert.equal(await page.evaluate(()=>fixture.partialCalls),1);
     await page.getByRole('button',{name:'Persona Weaver',exact:true}).click();

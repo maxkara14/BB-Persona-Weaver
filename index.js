@@ -1,5 +1,5 @@
 import { getContext } from '../../../extensions.js';
-import { eventSource, event_types, isGenerating, saveSettingsDebounced } from '../../../../script.js';
+import { eventSource, event_types, isGenerating, saveSettingsDebounced, streamingProcessor } from '../../../../script.js';
 import { user_avatar, getOrCreatePersonaDescriptor, setPersonaDescription } from '../../../personas.js';
 import { power_user } from '../../../power-user.js';
 import { getCurrentUserHandle } from '../../../user.js';
@@ -8,7 +8,7 @@ import { getTextGenModel } from '../../../textgen-settings.js';
 import { ConnectionManagerRequestService } from '../../shared.js';
 import { createWorldInfoEntry, reloadEditor, updateWorldInfoList, world_names, worldInfoCache } from '../../../world-info.js';
 import { assertCompletionAllowed } from './connections.mjs';
-import { contextIdentity, rangeCoverage, selectSources, unprocessedRanges } from './core.mjs';
+import { contextIdentity, rangeCoverage, selectSources, sourcesAreCurrent, unprocessedRanges } from './core.mjs';
 import { CanonController } from './controller.mjs';
 import { appendRun, loadState, onJournalChange, saveState } from './storage.mjs';
 import { createInterface } from './ui.mjs';
@@ -181,11 +181,33 @@ const open = createInterface(controller, uiHost, callback => { refreshView = cal
 const automation = new CanonAutomation(controller, { ...host, settings, getKey,
     notify: event => showAutomationNotice(event, globalThis.toastr, getKey()),
     isGenerating: () => isGenerating() || Boolean(document.querySelector('#persona-canon-dialog[open]')),
-    onSourcesChanged: scheduleAutomation,
-    onUpdate: () => { refreshView(); } });
+    onUpdate: () => {
+        refreshView();
+        if (!automation.running) scheduleAutomation();
+    } });
 let autoTimer;
+let pendingReply;
+let failedStreamMessageId;
+
+function clearAutoTrigger() {
+    clearTimeout(autoTimer);
+    pendingReply = null;
+    failedStreamMessageId = undefined;
+}
+
 function scheduleAutomation() {
-    clearTimeout(autoTimer); autoTimer = setTimeout(() => { void automation.tick(); }, 1000);
+    clearTimeout(autoTimer);
+    if (!pendingReply) return;
+    autoTimer = setTimeout(() => {
+        if (automation.running || isGenerating()) return;
+        const reply = pendingReply;
+        pendingReply = null;
+        if (!reply) return;
+        try {
+            const context = capture();
+            if (context.identity === reply.identity && sourcesAreCurrent(context.chat, [reply.source])) void automation.tick();
+        } catch { /* The original chat may no longer be open. */ }
+    }, 1000);
 }
 
 let boundaryFrame;
@@ -244,13 +266,44 @@ async function renderScanBoundaries(revision) {
 }
 
 for (const type of [event_types.MESSAGE_DELETED, event_types.MESSAGE_EDITED, event_types.MESSAGE_UPDATED, event_types.MESSAGE_SWIPED]) {
-    if (type) eventSource.on(type, () => { scheduleScanBoundaries(); refreshView(); scheduleAutomation(); });
+    if (type) eventSource.on(type, () => { scheduleScanBoundaries(); refreshView(); });
 }
-for (const type of [event_types.MESSAGE_RECEIVED, event_types.GENERATION_ENDED]) {
-    if (type) eventSource.on(type, () => { scheduleScanBoundaries(); refreshView(); scheduleAutomation(); });
+function refreshChatView() {
+    scheduleScanBoundaries();
+    refreshView();
 }
+function streamFailed() {
+    return streamingProcessor?.isStopped || streamingProcessor?.abortController?.signal.aborted;
+}
+
+eventSource.makeFirst(event_types.MESSAGE_RECEIVED, (id, type) => {
+    refreshChatView();
+    if (type === 'first_message' || !Number.isInteger(id) || failedStreamMessageId === id
+        || (streamingProcessor?.messageId === id && streamFailed())) return;
+    try {
+        const { identity, chat } = capture();
+        if (id < 0 || id >= chat.length) return;
+        const [source] = selectSources(chat, id, id, { allowEmpty: true });
+        if (source?.author !== 'model') return;
+        pendingReply = { identity, source };
+        scheduleAutomation();
+    } catch { /* The received reply has no active chat or persona. */ }
+});
+eventSource.makeFirst(event_types.GENERATION_ENDED, () => {
+    // Failed streams can emit MESSAGE_RECEIVED asynchronously, after the processor is cleared.
+    if (streamFailed()) {
+        failedStreamMessageId = streamingProcessor.messageId;
+        if (pendingReply?.source.id === failedStreamMessageId) pendingReply = null;
+    }
+    refreshChatView();
+    scheduleAutomation();
+});
+if (event_types.GENERATION_STOPPED) eventSource.on(event_types.GENERATION_STOPPED, clearAutoTrigger);
 if (event_types.GENERATION_STARTED) eventSource.on(event_types.GENERATION_STARTED, (_type, _options, dryRun) => {
-    if (!dryRun) scheduleScanBoundaries();
+    if (!dryRun) {
+        clearAutoTrigger();
+        scheduleScanBoundaries();
+    }
 });
 for (const type of [event_types.MORE_MESSAGES_LOADED, event_types.USER_MESSAGE_RENDERED, event_types.CHARACTER_MESSAGE_RENDERED]) {
     if (type) eventSource.on(type, scheduleScanBoundaries);
@@ -277,7 +330,7 @@ function register() {
 }
 
 for (const type of [event_types.CHAT_CHANGED, event_types.PERSONA_CHANGED]) eventSource.on(type, () => {
-    clearTimeout(autoTimer);
+    clearAutoTrigger();
     controller.cancel(); automation.resume(); refreshView(); scheduleScanBoundaries();
 });
 eventSource.on(event_types.APP_READY, register);
