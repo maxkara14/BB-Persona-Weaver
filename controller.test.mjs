@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CanonController } from './controller.mjs';
-import { rangeCoverage, selectSources } from './core.mjs';
+import { nextRangeForAnalysis, rangeCoverage, selectSources } from './core.mjs';
 import { apiBase, assertCompletionAllowed, listModels, requestAnalysis } from './connections.mjs';
 import { CanonAutomation } from './automation.mjs';
 import { analysisPrompt } from './prompt.mjs';
@@ -22,6 +22,11 @@ function fixture() {
         capture: () => ({ ...context }),
         loadState: async identity => copy(states.get(identity) ?? { version: 1, runs: [], history: [] }),
         saveState: async (identity, state) => { states.set(identity, copy(state)); },
+        appendRun: async (identity, run) => {
+            const state = await host.loadState(identity);
+            state.runs.push(run);
+            await host.saveState(identity, state);
+        },
         readBook: async () => copy(book), writeBook: async (name, next) => { writes++; book = copy(next); },
         makeEntry(data) { const uid = Math.max(-1, ...Object.keys(data.entries).map(Number)) + 1;
             const entry = { uid, key: [], content: '', comment: '', constant: false, disable: false }; data.entries[uid] = entry; return entry; },
@@ -144,6 +149,29 @@ test('empty successful analysis covers a scene; repeated analysis requires expli
     assert.equal((await f.analyze()).repeated, true); assert.equal(f.calls, 1);
     await f.analyze({ force: true }); assert.equal(f.calls, 2);
     assert.equal(rangeCoverage(f.context.chat, selectSources(f.context.chat, 0, 0), f.states.get('chat-a').runs).status, 'done');
+});
+
+test('scanning a replacement reply alone still allows a fresh analysis of its original scene', async () => {
+    const f = fixture();
+    f.context.chat.unshift({ mes: 'Вступление.' });
+    f.context.chat.push(...Array.from({ length: 9 }, (_, i) => ({ mes: `Сообщение ${i + 2}`, swipe_id: 0 })));
+    f.answer = { suggestions: [{ target: null, category: 'skills', title: 'Навыки', content: 'Умеет зашивать раны.',
+        reason: 'Прямое утверждение.', conflict: false, evidence: [{ messageId: 1, quote: 'Мать научила меня зашивать раны.' }] }] };
+    const { run: original } = await f.analyze({ start: 1, end: 10 });
+    assert.equal(original.suggestions.length, 1);
+    Object.assign(f.context.chat[10], { mes: 'Новый вариант ответа', swipe_id: 1 });
+    const next = async () => nextRangeForAnalysis(f.context.chat, (await f.controller.state(f.context)).runs, false);
+    // Cover the greeting separately so the first gap is the replacement at #10.
+    f.answer = { status: 'no_changes', reason: 'Nothing new', suggestions: [] };
+    await f.analyze({ start: 0, end: 0 });
+    assert.deepEqual(await next(), { start: 1, end: 10, refresh: true });
+    await f.analyze({ start: 10, end: 10 });
+    assert.equal((await f.controller.inspect(1, 10, false)).covered, 10);
+    assert.deepEqual(await next(), { start: 1, end: 10, refresh: true });
+    assert.equal((await f.analyze({ start: 1, end: 10 })).run.analysisOutcome, 'no_changes');
+    assert.equal(await next(), null);
+    assert.equal((await f.analyze({ start: 1, end: 10 })).repeated, true);
+    assert.equal(f.calls, 4);
 });
 
 function compressionFixture() {
@@ -358,7 +386,7 @@ test('multiple legacy entries require explicit consolidation before calling the 
 
 test('pending topic proposals from older versions must be analyzed again before writing', async () => {
     const f = fixture(); const { run } = await f.analyze();
-    delete f.controller.states.get('chat-a').runs[0].sectionVersion;
+    delete f.states.get('chat-a').runs[0].sectionVersion;
     await assert.rejects(() => f.controller.apply(run.id, run.suggestions[0].id), /до перехода на записи по разделам/);
     assert.equal(f.writes, 0);
 });
@@ -401,7 +429,7 @@ test('custom proposals can be routed into an existing section with its prior con
     const { run } = await f.analyze({ force: true }); const suggestion = run.suggestions[0];
     await assert.rejects(() => f.controller.configureCategory(run.id, suggestion.id, { name: ' ПрИвыЧки ' }), /стандартная категория/);
     await f.controller.configureCategory(run.id, suggestion.id, { destination: 'skills' });
-    const draft = f.controller.states.get('chat-a').runs.at(-1).suggestions[0];
+    const draft = (await f.controller.state(f.context)).runs.at(-1).suggestions[0];
     assert.equal(draft.before, before.content);
     assert.equal(draft.content, before.content + '\n\nУмеет накладывать повязки.');
     await assert.rejects(() => f.controller.apply(run.id, suggestion.id, { automatic: true }), /ручного подтверждения/);
@@ -793,6 +821,8 @@ test('provider refusal flags are rejected even with valid-looking no_changes con
 
 test('coverage survives controller reload, navigation, book changes, edits and swipes without losing the journal', async () => {
     const f=fixture(); f.context.chat.push({mes:'Продолжение',name:'Рассказчик',swipe_id:0});
+    f.context.chat[0].send_date = 'original-user';
+    f.context.chat[1].send_date = 'original-reply';
     f.answer={status:'no_changes',reason:'Nothing new',suggestions:[]};
     await f.analyze({end:1});
     const controller=new CanonController(f.host);
@@ -801,8 +831,124 @@ test('coverage survives controller reload, navigation, book changes, edits and s
     const original=copy(f.context);
     f.context={...f.context,identity:'other-chat'};assert.equal((await check()).status,'new');
     f.context={...copy(original),book:'Другая книга',chatName:'Переименован'};assert.equal((await check()).status,'done');
-    f.context.chat[1].swipe_id=1;assert.equal((await check()).status,'changed');
-    f.context=copy(original);f.context.chat[0].mes='Изменено';assert.equal((await check()).status,'changed');
+    Object.assign(f.context.chat[1], { swipe_id: 1, send_date: 'reroll', swipe_info: [{ send_date: 'original-reply' }] });
+    assert.deepEqual((await check()).ids,[0]);
+    assert.deepEqual((await check()).changedIds,[1]);
+    f.context=copy(original);f.context.chat[0].mes='Изменено';assert.deepEqual((await check()).ids,[1]);
+    f.context=copy(original);f.context.chat.shift();
+    assert.deepEqual((await controller.inspect(0, 0, false)).ids, [0]);
+    f.context.chat[0].send_date = 'replacement-with-identical-text';
+    assert.equal((await controller.inspect(0, 0, false)).covered, 0);
     assert.equal((await controller.state(f.context)).runs.length,1);
     f.context=copy(original);assert.equal((await check()).status,'done');
+});
+
+test('automation skips a short old gap and scans the eligible tail in both trigger modes', async () => {
+    for (const autoTrigger of ['messages', 'tokens']) {
+        const f = fixture();
+        f.context.chat = Array.from({ length: 8 }, (_, id) => ({ mes: `Сообщение ${id}`, send_date: id }));
+        f.answer = { status: 'no_changes', reason: 'Nothing new', suggestions: [] };
+        await f.analyze({ end: 1 });
+        await f.analyze({ start: 3, end: 4 });
+        const auto = new CanonAutomation(f.controller, { ...f.host, isGenerating: () => false, getKey: () => '',
+            countTokens: async text => text.split('\n').length * 50,
+            settings: () => ({ ...config, autoEnabled: true, autoTrigger, autoMessages: 3, autoTokens: 150 }) });
+        await auto.tick();
+        const runs = (await f.controller.state(f.context)).runs;
+        assert.deepEqual(runs.map(({ start, end }) => [start, end]), [[0, 1], [3, 4], [5, 7]]);
+        assert.equal((await f.controller.inspect(2, 2, false)).covered, 0);
+    }
+});
+
+test('deleting the tail during an automatic request discards its reply and allows the replacement to be scanned', async () => {
+    const f = fixture();
+    f.context.chat.push({ mes: 'Неудачный ответ', swipe_id: 0 });
+    let release;
+    let started;
+    const requestStarted = new Promise(resolve => { started = resolve; });
+    const answer = { status: 'no_changes', reason: 'Nothing new', suggestions: [] };
+    f.host.currentRequest = () => new Promise(resolve => { release = resolve; started(); });
+    let retries = 0;
+    const notices = [];
+    const auto = new CanonAutomation(f.controller, { ...f.host, isGenerating: () => false, getKey: () => '',
+        settings: () => ({ ...config, autoEnabled: true, autoTrigger: 'messages', autoMessages: 2 }),
+        onSourcesChanged: () => { retries++; }, notify: event => notices.push(event.type) });
+    const tick = auto.tick();
+    await requestStarted;
+    f.context.chat.pop();
+    release(response(answer));
+    await tick;
+    assert.equal(auto.blocked, false);
+    assert.equal(retries, 1);
+    assert.deepEqual(notices, ['started']);
+    assert.equal((await f.controller.state(f.context)).runs.length, 0);
+    f.context.chat.push({ mes: 'Новый вариант', swipe_id: 1 });
+    f.host.currentRequest = async () => response(answer);
+    await auto.tick();
+    assert.equal((await f.controller.inspect(0, 1, false)).status, 'done');
+});
+
+test('long-running coverage matches message versions across auto scans, deletions, rerolls and reloads', async () => {
+    const f = fixture();
+    f.context.chat = [];
+    const known = new Map();
+    const noChanges = { status: 'no_changes', reason: 'Nothing new', suggestions: [] };
+    f.answer = noChanges;
+    let controller = f.controller;
+    let identity = 0;
+    const autoHost = { ...f.host, isGenerating: () => false, getKey: () => '',
+        settings: () => ({ ...config, autoEnabled: true, autoTrigger: 'messages', autoMessages: 4 }) };
+    let auto = new CanonAutomation(controller, autoHost);
+
+    async function verifyCoverage() {
+        const expected = f.context.chat.flatMap((message, id) =>
+            known.get(message.send_date)?.has(message.swipe_id) ? [id] : []);
+        const result = await controller.inspect(0, f.context.chat.length - 1, false);
+        assert.deepEqual([...result.ids].sort((a, b) => a - b), expected);
+    }
+
+    function remember(run) {
+        for (const source of run.sources) {
+            const stamp = run.sourceAnchors[source.id];
+            if (!known.has(stamp)) known.set(stamp, new Set());
+            known.get(stamp).add(source.swipe);
+        }
+    }
+
+    for (let cycle = 0; cycle < 100; cycle++) {
+        const start = f.context.chat.length;
+        for (let index = 0; index < 6; index++) {
+            identity++;
+            f.context.chat.push({ mes: `Реплика ${identity}`, send_date: identity, swipe_id: 0 });
+        }
+        const stateBefore = await controller.state(f.context);
+        await auto.tick();
+        const stateAfter = await controller.state(f.context);
+        assert.equal(stateAfter.runs.length, stateBefore.runs.length + 1);
+        remember(stateAfter.runs.at(-1));
+        assert.equal(stateAfter.runs.at(-1).start, start);
+        const rerolled = f.context.chat.at(-2);
+        rerolled.swipe_id = 1;
+        rerolled.mes += ' · второй вариант';
+        f.context.chat.splice(Math.floor(f.context.chat.length / 3), 1);
+        await verifyCoverage();
+        // Short interior gaps stay below the automatic threshold.
+        await auto.tick();
+        assert.equal((await controller.state(f.context)).runs.length, stateAfter.runs.length);
+        if (cycle % 5 === 0) {
+            const id = f.context.chat.indexOf(rerolled);
+            const { run } = await controller.analyze({ start: id, end: id, includeHidden: false, config, key: '' });
+            remember(run);
+        }
+        if (cycle % 10 === 0) {
+            controller = new CanonController(f.host);
+            auto = new CanonAutomation(controller, autoHost);
+            assert.equal((await controller.state(f.context)).runs.length, stateAfter.runs.length + 1);
+        }
+        await verifyCoverage();
+    }
+    assert.equal(f.context.chat.length, 500);
+    assert.equal((await controller.state(f.context)).runs.length, 120);
+    assert.equal(f.calls, 120);
+    assert.equal(f.writes, 0);
 });

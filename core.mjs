@@ -25,7 +25,7 @@ export function contextIdentity({ persona, character, group, integrity }) {
     return JSON.stringify([persona, ...owner, integrity]);
 }
 
-export function selectSources(chat, start, end, { includeHidden = false } = {}) {
+export function selectSources(chat, start, end, { includeHidden = false, allowEmpty = false } = {}) {
     if (!Array.isArray(chat) || !Number.isInteger(start) || !Number.isInteger(end)
         || start < 0 || end < start || end >= chat.length) {
         throw new Error('Некорректный диапазон сообщений.');
@@ -35,13 +35,15 @@ export function selectSources(chat, start, end, { includeHidden = false } = {}) 
         const message = chat[id];
         // ST uses is_system for hidden messages. Inclusion is an explicit choice.
         if (!message || (!includeHidden && message.is_system) || typeof message.mes !== 'string' || !message.mes.trim()) continue;
+        // While generating another swipe, ST can leave the previous text in mes.
+        if (Array.isArray(message.swipes) && message.swipes.length && message.swipe_id >= message.swipes.length) continue;
         sources.push({
             id, text: message.mes, name: String(message.name ?? ''),
             author: message.is_user ? 'user' : 'model',
             swipe: message.swipe_id ?? null, hidden: Boolean(message.is_system),
         });
     }
-    if (!sources.length) throw new Error('В диапазоне нет доступных текстовых сообщений.');
+    if (!sources.length && !allowEmpty) throw new Error('В диапазоне нет доступных текстовых сообщений.');
     return sources;
 }
 
@@ -153,22 +155,121 @@ export function entryLabels(entry) {
     return [...labels.values()];
 }
 
-export function rangeCoverage(chat, sources, runs) {
-    const covered = new Set();
-    let changed = false;
-    for (const run of runs) {
-        if (run.validationIssues?.length || run.suggestions?.some(item => item.status === 'pending' && item.keywordIssue)) continue;
-        if (!run.sources.some(old => sources.some(source => source.id === old.id))) continue;
-        let current;
-        try { current = selectSources(chat, run.start, run.end, { includeHidden: run.includeHidden }); }
-        catch { changed = true; continue; }
-        if (!canRestore(current, run.sources)) { changed = true; continue; }
-        for (const source of sources) {
-            if (run.sources.some(old => old.id === source.id && canRestore(old, source))) covered.add(source.id);
+export function messageAnchor(message) {
+    return message?.swipe_info?.[0]?.send_date ?? message?.send_date ?? null;
+}
+
+export function sceneSourcesAreCurrent(chat, { start, end, includeHidden, sources, sourceAnchors }) {
+    if (end >= chat.length) return false;
+    return canRestore(selectSources(chat, start, end, { includeHidden, allowEmpty: true }), sources)
+        && sources.every(source => sourceAnchors?.[source.id] == null
+            || messageAnchor(chat[source.id]) === sourceAnchors[source.id]);
+}
+
+function runCountsForCoverage(run) {
+    return !run.validationIssues?.length && !run.suggestions?.some(item => item.status === 'pending' && item.keywordIssue);
+}
+
+export function hasCurrentScene(chat, sources, runs) {
+    const first = sources[0].id;
+    const last = sources.at(-1).id;
+    return runs.some(run => {
+        if (run.start > first || run.end < last || !runCountsForCoverage(run) || !sceneSourcesAreCurrent(chat, run)) return false;
+        const ids = new Set(run.sources.map(source => source.id));
+        return sources.every(source => ids.has(source.id));
+    });
+}
+
+export function nextRangeForAnalysis(chat, runs, includeHidden) {
+    const sources = selectSources(chat, 0, chat.length - 1, { includeHidden });
+    const coverage = rangeCoverage(chat, sources, runs);
+    const [gap] = unprocessedRanges(sources, new Set(coverage.ids));
+    const gapStart = gap?.[0].id;
+    const gapEnd = gap?.at(-1).id;
+
+    // A replacement reply can need the same context as the original pending findings.
+    for (const run of [...runs].reverse()) {
+        const end = Math.min(run.end, chat.length - 1);
+        if (run.start > end || (gap && (run.start > gapStart || end < gapStart))
+            || !run.suggestions?.some(item => item.status === 'pending') || sceneSourcesAreCurrent(chat, run)) continue;
+        const scene = selectSources(chat, run.start, end, { includeHidden, allowEmpty: true });
+        if (scene.length && !hasCurrentScene(chat, scene, runs)) {
+            return { start: run.start, end, refresh: true };
         }
     }
-    return { covered: covered.size, ids: [...covered], total: sources.length,
-        status: covered.size === sources.length ? 'done' : covered.size ? 'partial' : changed ? 'changed' : 'new' };
+    return gap ? { start: gapStart, end: gapEnd, refresh: false } : null;
+}
+
+function sourceVersion(source) {
+    return JSON.stringify([source.text, source.name, source.author, source.swipe, source.hidden]);
+}
+
+function indexUnique(index, key, id) {
+    index.set(key, index.has(key) ? null : id);
+}
+
+export function rangeCoverage(chat, sources, runs) {
+    const covered = new Set();
+    const changed = new Set();
+    const versions = new Map();
+    const anchoredVersions = new Map();
+    const anchors = new Map();
+    const selectedIds = new Set(sources.map(source => source.id));
+    for (const source of sources.length ? selectSources(chat, 0, chat.length - 1, { includeHidden: true }) : []) {
+        const version = sourceVersion(source);
+        const anchor = messageAnchor(chat[source.id]);
+        indexUnique(versions, version, source.id);
+        if (anchor === null) continue;
+        indexUnique(anchoredVersions, JSON.stringify([anchor, version]), source.id);
+        indexUnique(anchors, JSON.stringify([anchor, source.author]), source.id);
+    }
+    for (const run of runs) {
+        if (!runCountsForCoverage(run)) continue;
+        const legacyVersions = new Map();
+        let originalSceneMatches;
+        for (const old of run.sources) {
+            if (run.sourceAnchors?.[old.id] == null) indexUnique(legacyVersions, sourceVersion(old), old.id);
+        }
+        for (const old of run.sources) {
+            const anchor = run.sourceAnchors?.[old.id] ?? null;
+            const version = sourceVersion(old);
+            let id = anchor === null ? versions.get(version) : anchoredVersions.get(JSON.stringify([anchor, version]));
+            if (id === null || (id !== undefined && anchor === null && legacyVersions.get(version) === null)) {
+                // Identical messages without distinct timestamps can only be credited at their original positions.
+                if (originalSceneMatches === undefined) {
+                    try { originalSceneMatches = sceneSourcesAreCurrent(chat, run); }
+                    catch { originalSceneMatches = false; }
+                }
+                id = originalSceneMatches ? old.id : null;
+            }
+            if (id != null) {
+                if (selectedIds.has(id)) covered.add(id);
+                continue;
+            }
+            const changedId = anchor === null ? old.id : anchors.get(JSON.stringify([anchor, old.author]));
+            if (selectedIds.has(changedId)) changed.add(changedId);
+        }
+    }
+    const changedIds = [...changed].filter(id => !covered.has(id));
+    return { covered: covered.size, ids: [...covered], changedIds, total: sources.length,
+        status: covered.size === sources.length ? 'done' : covered.size ? 'partial' : changedIds.length ? 'changed' : 'new' };
+}
+
+export function unprocessedRanges(sources, covered) {
+    const ranges = [];
+    let range;
+    for (const source of sources) {
+        if (covered.has(source.id)) {
+            range = undefined;
+        } else {
+            if (!range) {
+                range = [];
+                ranges.push(range);
+            }
+            range.push(source);
+        }
+    }
+    return ranges;
 }
 
 // Explicit completion status prevents a bare empty list from marking coverage.

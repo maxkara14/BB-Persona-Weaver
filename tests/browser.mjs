@@ -10,6 +10,11 @@ import assert from 'node:assert/strict';
 
 const { firefox } = await import(process.env.PERSONA_CANON_PLAYWRIGHT_MODULE || 'playwright');
 const root = fileURLToPath(new URL('../', import.meta.url));
+const memoryBoundaryCss = await readFile(join(root, '../SillyTavern-MemoryBooks/style.css'), 'utf8').catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return '.mes.stmb_memory_boundary_target {padding-top: 30px;}'
+        + '.stmb_memory_boundary_divider {position: absolute; top: 8px; left: 12px; right: 12px; font-size: 12px; line-height: 1;}';
+});
 const hasOverflow = node => [node, ...node.querySelectorAll('.pc-body,.pc-panel,.pc-settings-screen')]
     .some(surface => surface.getClientRects().length && surface.scrollWidth > surface.clientWidth + 1);
 const bookNames = new Set(['Канон']);
@@ -33,7 +38,7 @@ body{margin:0;background:#181a1d;color:#eeeae2;font:16px/1.5 "Segoe UI",sans-ser
 </style><link rel="stylesheet" href="/scripts/extensions/third-party/BB-Persona-Weaver/style.css"></head><body><div id="extensions_settings2"></div><div id="extensionsMenu"></div><button id="extensionsMenuButton">Меню</button><div id="chat"><div class="mes" mesid="0">Мать научила меня зашивать раны.</div></div><script>
 const listeners=new Map();
 window.fixture={calls:0,profileCalls:0,answer:${JSON.stringify(answer)},profiles:[{id:'text',name:'Текстовый профиль',model:'fixture-text'}],
-types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',GENERATION_ENDED:'generation_ended'},
+types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',GENERATION_ENDED:'generation_ended',MESSAGE_SWIPED:'message_swiped',MESSAGE_DELETED:'message_deleted',MORE_MESSAGES_LOADED:'more_messages_loaded'},
 events:{on(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).push(fn)},async emit(type,...args){for(const fn of listeners.get(type)||[])await fn(...args)},removeListener(){}},
 power:{persona_description_lorebook:'Канон',persona_description:'Краткое ядро.',reasoning:{},persona_descriptions:{'aya.png':{lorebook:'Канон'}}},
 ctx:{chat:[{mes:'Мать научила меня зашивать раны.',is_user:true,name:'Ая'},{mes:'Она взяла иглу.',name:'Рассказчик',swipe_id:0}],chatMetadata:{integrity:'fixture-a'},characters:[{avatar:'npc.png'}],characterId:0,groupId:null,name1:'Ая',mainApi:'openai',onlineStatus:'connected',maxContext:32000,
@@ -53,6 +58,8 @@ const server = createServer(async (req, res) => {
         else if (path.startsWith('/scripts/extensions/third-party/BB-Persona-Weaver/') && /^[\w.-]+$/.test(path.split('/').at(-1))) {
             const file = path.split('/').at(-1); type = file.endsWith('.css') ? 'text/css' : 'application/javascript';
             content = await readFile(join(root, file));
+        } else if (path === '/memory-books.css') {
+            type = 'text/css'; content = memoryBoundaryCss;
         } else if (path === '/api/worldinfo/list') {
             type = 'application/json'; content = JSON.stringify(bookExists ? [...bookNames].map(file_id => ({file_id})) : []);
         } else if (path === '/api/worldinfo/get' || path === '/api/worldinfo/edit') {
@@ -69,6 +76,124 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, process.env.PERSONA_CANON_HTTP_IP ? '0.0.0.0' : '127.0.0.1', resolve));
 const browser = await firefox.launch({ headless: true, ...(process.env.PERSONA_CANON_FIREFOX ? { executablePath: process.env.PERSONA_CANON_FIREFOX } : {}) });
 try {
+    const shared = await browser.newContext();
+    try {
+        const tabs = await Promise.all([shared.newPage(), shared.newPage()]);
+        const testUrl = `http://127.0.0.1:${server.address().port}`;
+        const journalKey = JSON.stringify(['fixture-account', JSON.stringify(['aya.png', 'character', 'npc.png', 'fixture-a'])]);
+        for (const [index, tab] of tabs.entries()) {
+            await tab.goto(testUrl);
+            await tab.evaluate(() => { fixture.answer = { status: 'no_changes', reason: 'No new facts.', suggestions: [] }; });
+            await tab.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
+            const edge = tab.getByRole('spinbutton', { name: index === 0 ? 'До' : 'От', exact: true });
+            await edge.fill(String(index));
+            await edge.press('Tab');
+            await tab.getByText('Не анализировался', { exact: true }).waitFor();
+        }
+        const stale = await tabs[1].evaluate(async key => {
+            const { loadState } = await import('/scripts/extensions/third-party/BB-Persona-Weaver/storage.mjs');
+            return loadState(key);
+        }, journalKey);
+        for (const tab of tabs) {
+            await tab.getByRole('button', { name: 'Анализировать', exact: true }).click();
+            await tab.getByText('Новых устойчивых деталей нет. Сцена отмечена проанализированной.', { exact: true }).waitFor();
+        }
+        const refused = await tabs[1].evaluate(async ({ key, state }) => {
+            const { saveState } = await import('/scripts/extensions/third-party/BB-Persona-Weaver/storage.mjs');
+            try { await saveState(key, state); }
+            catch (error) { return error.message; }
+            return '';
+        }, { key: journalKey, state: stale });
+        assert.match(refused, /Журнал изменился в другой вкладке/);
+        const resultsIn = tab => tab.getByLabel('Результат анализа', { exact: true }).locator('option');
+        await resultsIn(tabs[0]).nth(1).waitFor({ state: 'attached' });
+        for (const tab of tabs) {
+            await tab.reload();
+            await tab.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
+            await resultsIn(tab).nth(1).waitFor({ state: 'attached' });
+            assert.equal(await resultsIn(tab).count(), 2);
+            const starts = await tab.evaluate(async key => {
+                const { loadState } = await import('/scripts/extensions/third-party/BB-Persona-Weaver/storage.mjs');
+                return (await loadState(key)).runs.map(run => run.start);
+            }, journalKey);
+            assert.deepEqual(starts, [0, 1]);
+        }
+    } finally {
+        await shared.close();
+    }
+
+    const boundaryPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await boundaryPage.goto(`http://127.0.0.1:${server.address().port}`);
+    await boundaryPage.addStyleTag({ url: '/memory-books.css' });
+    await boundaryPage.addStyleTag({ content: '.mes {position: relative; box-sizing: border-box; padding-inline: 10px;} .mes_block {width: 100%;}' });
+    await boundaryPage.evaluate(() => {
+        document.querySelector('#chat').innerHTML = '<div class="mes" mesid="0"><div class="mes_block">Мать научила меня зашивать раны.</div></div>'
+            + '<div class="mes" mesid="1"><div class="mes_block">Она взяла иглу.</div></div>';
+    });
+    const boundaryMenu = boundaryPage.getByRole('button', { name: 'Persona Weaver', exact: true });
+    await boundaryMenu.click();
+    await boundaryPage.getByRole('button', { name: 'Анализировать', exact: true }).click();
+    const boundary = boundaryPage.locator('.pc-scan-boundary');
+    await boundary.filter({ hasText: 'Проверено до этого сообщения' }).waitFor();
+    await boundaryPage.keyboard.press('Escape');
+    await boundaryPage.evaluate(async () => {
+        fixture.ctx.chat[1].swipes = [fixture.ctx.chat[1].mes];
+        fixture.ctx.chat[1].swipe_id = 1;
+        await fixture.events.emit(fixture.types.MESSAGE_SWIPED, 1);
+    });
+    await boundary.waitFor({ state: 'detached' });
+    await boundaryPage.evaluate(async () => {
+        fixture.ctx.chat[1].mes = 'Она отложила иглу.';
+        fixture.ctx.chat[1].swipes.push(fixture.ctx.chat[1].mes);
+        const message = document.querySelector('.mes[mesid="1"]');
+        message.classList.add('stmb_memory_boundary_target');
+        const memoryBoundary = document.createElement('div');
+        memoryBoundary.className = 'stmb_memory_boundary_divider';
+        memoryBoundary.textContent = 'Memory Books';
+        message.prepend(memoryBoundary);
+        await fixture.events.emit(fixture.types.MESSAGE_SWIPED, 1);
+    });
+    await boundary.filter({ hasText: 'Участок для повторного анализа' }).waitFor();
+    const screenshots = process.env.PERSONA_CANON_SCREENSHOTS;
+    for (const width of [1440, 390]) {
+        await boundaryPage.setViewportSize({ width, height: 844 });
+        const weaverBox = await boundary.boundingBox();
+        const memoryBox = await boundaryPage.locator('.stmb_memory_boundary_divider').boundingBox();
+        assert.ok(memoryBox.y + memoryBox.height <= weaverBox.y, 'The two boundaries have separate vertical space');
+        assert.ok(weaverBox.x + weaverBox.width <= width, 'The Weaver boundary fits the chat width');
+        if (screenshots) {
+            await mkdir(screenshots, { recursive: true });
+            await boundaryPage.screenshot({ path: join(screenshots, `persona-weaver-boundaries-${width}.png`) });
+        }
+    }
+    await boundaryMenu.click();
+    await boundaryPage.getByText('Устаревший результат.', { exact: false }).waitFor();
+    assert.equal(await boundaryPage.getByRole('button', { name: 'Принять и сохранить' }).count(), 0);
+    await boundaryPage.getByLabel('Показать результаты', { exact: true }).selectOption('pending');
+    await boundaryPage.getByText('Нет результатов для выбранного фильтра.', { exact: true }).waitFor();
+    const nextRange = boundaryPage.getByRole('button', { name: 'Следующий участок для анализа →', exact: true });
+    const boundaryStart = boundaryPage.getByRole('spinbutton', { name: 'От', exact: true });
+    const runBoundaryAnalysis = boundaryPage.getByRole('button', { name: 'Анализировать', exact: true });
+    await nextRange.click();
+    assert.equal(await boundaryStart.inputValue(), '0');
+    await boundaryPage.evaluate(() => { fixture.answer = { status: 'no_changes', reason: 'No new facts.', suggestions: [] }; });
+    await boundaryStart.fill('1');
+    await boundaryStart.press('Tab');
+    await runBoundaryAnalysis.click();
+    await boundaryPage.getByText('Новых устойчивых деталей нет. Сцена отмечена проанализированной.', { exact: true }).waitFor();
+    await nextRange.click();
+    assert.equal(await boundaryStart.inputValue(), '0');
+    await boundaryPage.getByText('Нужен анализ сообщений вместе · 2/2', { exact: true }).waitFor();
+    await runBoundaryAnalysis.click();
+    await boundaryPage.getByText('Проанализирован · 2/2', { exact: true }).waitFor();
+    assert.equal(await boundaryPage.evaluate(() => fixture.calls), 3);
+    await boundaryPage.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await boundaryPage.getByText('Отображение в чате', { exact: true }).click();
+    await boundaryPage.getByRole('checkbox', { name: 'Показывать границы анализа Persona Weaver' }).uncheck();
+    await boundary.waitFor({ state: 'detached' });
+    assert.equal(await boundaryPage.locator('.stmb_memory_boundary_divider').count(), 1);
+    await boundaryPage.close();
+
     const page = await browser.newPage({ viewport: { width: 1440, height: 1100 } });
     const errors = []; page.on('pageerror', error => errors.push(error.message));
     page.on('dialog', dialog => dialog.accept());
@@ -514,7 +639,7 @@ try {
     await page.getByRole('button', { name: 'Восстановить предыдущую версию', exact: true }).first().click();
     await page.getByText('Операция отменена.', { exact: true }).waitFor();
     assert.deepEqual(book.entries[relationship.uid], beforeCompression);
-    await page.evaluate(async () => {
+    const paginationChat = await page.evaluate(async () => {
         const { loadState, saveState } = await import('/scripts/extensions/third-party/BB-Persona-Weaver/storage.mjs');
         const identity = JSON.stringify(['aya.png', 'character', 'npc.png', 'auto-partial']);
         const key = JSON.stringify(['fixture-account', identity]);
@@ -522,9 +647,15 @@ try {
         state.runs = Array.from({ length: 45 }, (_, id) => ({ ...structuredClone(template), id: `pager-${id}`, validationIssues: [],
             suggestions: id % 2 === 0 ? [{ ...structuredClone(template.suggestions[0]), status: id % 4 === 0 ? 'pending' : 'applied' }] : [] }));
         await saveState(key, state);
+        const sources = new Map(template.sources.map(source => [source.id, source]));
+        return Array.from({ length: template.end + 1 }, (_, id) => {
+            const source = sources.get(id);
+            return source ? { mes: source.text, name: source.name, is_user: source.author === 'user',
+                is_system: source.hidden, swipe_id: source.swipe, send_date: template.sourceAnchors?.[id] } : { is_system: true };
+        });
     });
     await page.reload();
-    await page.evaluate(() => { fixture.ctx.chatMetadata.integrity = 'auto-partial'; });
+    await page.evaluate(chat => { fixture.ctx.chatMetadata.integrity = 'auto-partial'; fixture.ctx.chat = chat; }, paginationChat);
     await page.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
     const results = page.getByLabel('Результат анализа', { exact: true });
     await results.waitFor();

@@ -164,12 +164,15 @@ test('informational labels combine multiple chats and general origins without al
     assert.equal(entry.disable, false); assert.equal(entry.constant, true);
 });
 
-test('coverage recognizes overlapping, empty-result runs and invalidates edits or inserted sources', () => {
+test('coverage preserves unchanged messages from empty-result runs after an edit or deletion', () => {
     const run = { start: 0, end: 1, sources, includeHidden: false, suggestions: [] };
     assert.equal(rangeCoverage(chat, sources, [run]).status, 'done');
     assert.equal(rangeCoverage(chat, selectSources(chat, 0, 2, { includeHidden: true }), [run]).status, 'partial');
     const changed = structuredClone(chat); changed[1].mes = 'Изменено';
-    assert.equal(rangeCoverage(changed, selectSources(changed, 0, 1), [run]).status, 'changed');
+    assert.deepEqual(rangeCoverage(changed, selectSources(changed, 0, 1), [run]),
+        { status: 'partial', covered: 1, total: 2, ids: [0], changedIds: [1] });
+    const shifted = chat.slice(1);
+    assert.deepEqual(rangeCoverage(shifted, selectSources(shifted, 0, 0), [run]).ids, [0]);
     assert.equal(rangeCoverage(chat, sources, []).status, 'new');
     const appended = [...chat, { mes: 'Следующая сцена', is_user: true }];
     assert.equal(rangeCoverage(appended, selectSources(appended, 0, 1), [run]).status, 'done');

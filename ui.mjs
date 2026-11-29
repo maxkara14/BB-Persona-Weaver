@@ -1,4 +1,4 @@
-import { CATEGORIES, entryLabels, managedEntries, rangeCoverage, selectSources } from './core.mjs';
+import { CATEGORIES, entryLabels, hasCurrentScene, managedEntries, nextRangeForAnalysis, rangeCoverage, sceneSourcesAreCurrent, selectSources } from './core.mjs';
 import { listModels, safeConnection } from './connections.mjs';
 import { defaultPrompt } from './prompt.mjs';
 import { SECTION_NAMES } from './sections.mjs';
@@ -213,6 +213,12 @@ export function createInterface(controller, host, subscribe) {
         const compressionPrompt = el('textarea'); compressionPrompt.value = config.compressionPrompt || DEFAULT_COMPRESSION_PROMPT; compressionPrompt.rows = 8;
         compressionPrompt.onchange = () => host.saveSettings({ compressionPrompt: compressionPrompt.value });
         compression.append(field('Инструкции сжатия', compressionPrompt), el('p', 'Сокращает формулировки и повторы, сохраняя факты. Используется выбранное подключение; ключи и параметры записи не меняются.', 'pc-muted'), button('Восстановить промпт сжатия', () => { host.saveSettings({ compressionPrompt: '' }); compressionPrompt.value = DEFAULT_COMPRESSION_PROMPT; }));
+        const display = block('Отображение в чате');
+        const boundary = input('', 'checkbox'); boundary.checked = config.showScanBoundary === true;
+        boundary.onchange = () => host.saveSettings({ showScanBoundary: boundary.checked });
+        const boundaryLabel = el('label', undefined, 'pc-check');
+        boundaryLabel.append(boundary, el('span', 'Показывать границы анализа Persona Weaver'));
+        display.append(boundaryLabel);
         const auto = block('Автосоздание записей');
         const enabled = input('', 'checkbox'); enabled.checked = Boolean(config.autoEnabled); enabled.disabled = !context;
         enabled.onchange = () => host.saveSettings({ autoEnabled: enabled.checked });
@@ -320,23 +326,24 @@ export function createInterface(controller, host, subscribe) {
             const includeLabel = el('label', undefined, 'pc-check'); includeLabel.append(include, el('span', 'Скрытые сообщения'));
             scene.append(toolbar);
             let coverage;
-            try { coverage = rangeCoverage(context.chat, selectSources(context.chat, from, to, { includeHidden: hidden }), state.runs); }
+            let currentScene = false;
+            try {
+                const sources = selectSources(context.chat, from, to, { includeHidden: hidden });
+                coverage = rangeCoverage(context.chat, sources, state.runs);
+                currentScene = hasCurrentScene(context.chat, sources, state.runs);
+            }
             catch { /* Invalid/empty selection is explained when starting analysis. */ }
             const options = el('div', undefined, 'pc-scene-options');
-            options.append(includeLabel, el('span', coverage ? `${coverageNames[coverage.status]}${coverage.covered ? ` · ${coverage.covered}/${coverage.total}` : ''}` : 'Диапазон не выбран', 'pc-coverage-status'));
+            const coverageLabel = coverage?.status === 'done' && !currentScene ? 'Нужен анализ сообщений вместе' : coverageNames[coverage?.status];
+            options.append(includeLabel, el('span', coverage ? `${coverageLabel}${coverage.covered ? ` · ${coverage.covered}/${coverage.total}` : ''}` : 'Диапазон не выбран', 'pc-coverage-status'));
             scene.append(options);
             const coverageBar = el('div', undefined, 'pc-coverage');
-            const next = button('Следующий необработанный участок →', () => {
+            const next = button('Следующий участок для анализа →', () => {
                 try {
-                    const sources = selectSources(context.chat, 0, context.chat.length - 1, { includeHidden: hidden });
-                    const covered = new Set(rangeCoverage(context.chat, sources, state.runs).ids);
-                    const missing = sources.filter(source => !covered.has(source.id));
-                    if (!missing.length) { say('Все доступные сообщения проанализированы.'); return; }
-                    from = missing[0].id; to = from;
-                    for (const source of sources.filter(source => source.id > from)) {
-                        if (covered.has(source.id)) break;
-                        to = source.id;
-                    }
+                    const range = nextRangeForAnalysis(context.chat, state.runs, hidden);
+                    if (!range) { say('Все доступные сообщения проанализированы.'); return; }
+                    from = range.start; to = range.end;
+                    if (range.refresh) say('Выбрана сцена с устаревшими находками. Нажмите «Анализировать», чтобы получить актуальный результат.');
                     void render();
                 } catch (error) { say(error.message, true); }
             }); next.classList.add('pc-text-button'); coverageBar.append(next);
@@ -370,11 +377,12 @@ export function createInterface(controller, host, subscribe) {
         }
     }
 
-    function resultControls(panel, state) {
+    function resultControls(panel, state, context) {
         const filter = select([['all', 'Все'], ['findings', 'С находками'], ['pending', 'Ожидают решения']], resultsFilter);
         filter.onchange = () => { resultsFilter = filter.value; resultsPage = 0; selectedRun = null; selectedSuggestion = null; void render(); };
         panel.append(field('Показать результаты', filter));
-        const result = resultPage(state.runs, resultsFilter, resultsPage); resultsPage = result.page;
+        const result = resultPage(state.runs, resultsFilter, resultsPage, run => sceneSourcesAreCurrent(context.chat, run));
+        resultsPage = result.page;
         const nav = el('div', undefined, 'pc-actions'); nav.setAttribute('aria-label', 'Страницы результатов');
         nav.append(el('span', `Результатов: ${result.total} · ${result.page + 1}/${result.pages}`, 'pc-muted'));
         if (result.pages > 1) {
@@ -392,11 +400,14 @@ export function createInterface(controller, host, subscribe) {
             const empty = el('div', undefined, 'pc-empty');
             empty.append(el('strong', 'Новых находок пока нет'), el('p', 'Выберите сцену — здесь появятся детали для проверки.')); panel.append(empty); return;
         }
-        const visible = resultControls(panel, state);
+        const visible = resultControls(panel, state, context);
         if (!visible.length) { panel.append(el('p', 'Нет результатов для выбранного фильтра.', 'pc-empty')); return; }
         const run = visible.find(item => item.id === selectedRun) ?? visible[0]; selectedRun = run.id;
-        const picker = select(visible.map(item => [item.id, `№${item.start}–${item.end} · ${new Date(item.date).toLocaleString()} · ${item.suggestions.length} находок`]), run.id);
+        const currentRuns = new Set(visible.filter(item => sceneSourcesAreCurrent(context.chat, item)));
+        const stale = !currentRuns.has(run);
+        const picker = select(visible.map(item => [item.id, `№${item.start}–${item.end} · ${new Date(item.date).toLocaleString()} · ${item.suggestions.length} находок${currentRuns.has(item) ? '' : ' · Устарел'}`]), run.id);
         picker.onchange = () => { selectedRun = picker.value; selectedSuggestion = null; void render(); }; panel.append(field('Результат анализа', picker));
+        if (stale) panel.append(el('p', 'Устаревший результат. Сообщения этой сцены изменились или были удалены. Для новых находок повторите анализ актуальной сцены.', 'pc-warning'));
         if (run.validationIssues?.length) {
             const issues = el('details', undefined, 'pc-warning pc-validation-issues'); issues.open = true;
             issues.append(el('summary', `Не прошли проверку источников: ${run.validationIssues.length}`),
@@ -417,7 +428,7 @@ export function createInterface(controller, host, subscribe) {
         const list = el('nav', undefined, 'pc-list'); list.setAttribute('aria-label', 'Найденные детали');
         const current = run.suggestions.find(item => item.id === selectedSuggestion) ?? run.suggestions.find(item => item.status === 'pending') ?? run.suggestions[0];
         const prepared = state.history.find(item => item.status === 'prepared' && item.suggestionId === current.id);
-        const editable = current.status === 'pending' && !prepared;
+        const editable = current.status === 'pending' && !prepared && !stale;
         selectedSuggestion = current.id;
         for (const item of run.suggestions) {
             const control = button('', () => {
@@ -428,7 +439,8 @@ export function createInterface(controller, host, subscribe) {
                 });
             });
             control.classList.add('pc-item'); control.setAttribute('aria-pressed', String(item.id === current.id));
-            control.append(el('strong', item.title), el('small', `${statusNames[item.status]}${item.evidenceIssue ? ' · Проверьте источники' : ''}${item.keywordIssue ? ' · Ошибка ключей RU / EN' : ''}${item.conflict ? ' · Противоречие' : ''}`)); list.append(control);
+            const status = stale && item.status === 'pending' ? 'Устарела' : statusNames[item.status];
+            control.append(el('strong', item.title), el('small', `${status}${item.evidenceIssue ? ' · Проверьте источники' : ''}${item.keywordIssue ? ' · Ошибка ключей RU / EN' : ''}${item.conflict ? ' · Противоречие' : ''}`)); list.append(control);
         }
         const detail = el('article', undefined, 'pc-detail');
         const back = button('← К списку', () => { layout.classList.remove('pc-show-detail'); list.scrollIntoView({ block: 'start' }); }); back.classList.add('pc-back'); detail.append(back);
@@ -468,7 +480,8 @@ export function createInterface(controller, host, subscribe) {
         }
         const evidence = el('details', undefined, 'pc-evidence'); evidence.append(el('summary', 'Источники и авторство'));
         for (const source of current.evidence) {
-            evidence.append(el('blockquote', source.quote), button(`Сообщение №${source.messageId} · ${source.author === 'user' ? 'Пользователь' : 'Модель'}`, () => {
+            const sourceLabel = `Сообщение №${source.messageId} · ${source.author === 'user' ? 'Пользователь' : 'Модель'}`;
+            evidence.append(el('blockquote', source.quote), stale ? el('span', sourceLabel, 'pc-muted') : button(sourceLabel, () => {
                 try { host.revealMessage(source.messageId); void close(); } catch (error) { say(error.message, true); }
             }));
         }
@@ -487,12 +500,12 @@ export function createInterface(controller, host, subscribe) {
 
     function renderRuns(panel, context, state) {
         if (!state.runs.length) panel.append(el('p', 'Успешных анализов пока нет.', 'pc-empty'));
-        const visible = resultControls(panel, state);
+        const visible = resultControls(panel, state, context);
         if (state.runs.length && !visible.length) panel.append(el('p', 'Нет результатов для выбранного фильтра.', 'pc-empty'));
         for (const run of visible) {
             const row = el('section', undefined, 'pc-record');
             let current = false;
-            try { current = rangeCoverage(context.chat, selectSources(context.chat, run.start, run.end, { includeHidden: run.includeHidden }), [run]).status === 'done'; } catch { /* Deleted range. */ }
+            try { current = sceneSourcesAreCurrent(context.chat, run); } catch { /* Deleted range. */ }
             row.append(el('h3', `№${run.start}–${run.end} · ${run.validationIssues?.length ? 'Есть ошибки источников' : run.suggestions.some(item => item.status === 'pending' && item.keywordIssue) ? 'Есть ошибки ключей' : current ? 'Проанализирован' : 'Источники изменились'}`),
                 el('p', `${new Date(run.date).toLocaleString()} · ${run.connection.model} · ${run.inputTokens} токенов входа (оценка ST)`, 'pc-muted'),
                 button(`Открыть находки (${run.suggestions.length})`, () => { selectedRun = run.id; selectedSuggestion = null; tab = 'suggestions'; void render(); })); panel.append(row);

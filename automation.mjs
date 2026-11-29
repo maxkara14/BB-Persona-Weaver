@@ -1,4 +1,5 @@
-import { rangeCoverage, selectSources } from './core.mjs';
+import { canRestore, rangeCoverage, selectSources, unprocessedRanges } from './core.mjs';
+import { AnalysisSourcesChanged } from './controller.mjs';
 
 export class CanonAutomation {
     constructor(controller, host) { this.controller = controller; this.host = host; this.running = false; this.blocked = false; this.status = 'Выключено'; this.activity = null; }
@@ -28,22 +29,30 @@ export class CanonAutomation {
             context = this.host.capture();
             if (!context.chat.length) return;
             const state = await this.controller.state(context);
-            const sources = selectSources(context.chat, 0, context.chat.length - 1);
+            const sources = selectSources(context.chat, 0, context.chat.length - 1, { allowEmpty: true });
             const covered = new Set(rangeCoverage(context.chat, sources, state.runs).ids);
-            const first = sources.findIndex(source => !covered.has(source.id));
-            if (first < 0) return;
-            const batch = [];
-            for (const source of sources.slice(first)) { if (covered.has(source.id)) break; batch.push(source); }
-            const reached = config.autoTrigger === 'tokens'
-                ? await this.host.countTokens(batch.map(item => item.text).join('\n')) >= config.autoTokens
-                : batch.length >= config.autoMessages;
+            const gaps = unprocessedRanges(sources, covered);
+            if (!gaps.length) return;
+            let batch;
+            let largestGap = 0;
+            for (const gap of gaps) {
+                largestGap = Math.max(largestGap, gap.length);
+                const reached = config.autoTrigger === 'tokens'
+                    ? await this.host.countTokens(gap.map(item => item.text).join('\n')) >= config.autoTokens
+                    : gap.length >= config.autoMessages;
+                if (reached) { batch = gap; break; }
+            }
             this.controller.assertContext(context);
-            if (!reached) { this.status = `Ожидание порога · ${batch.length} сообщ.`; return; }
+            if (this.host.isGenerating()) return;
+            if (!batch) { this.status = `Ожидание порога · ${largestGap} сообщ.`; return; }
+            const current = this.host.capture();
+            const start = batch[0].id, end = batch.at(-1).id;
+            if (end >= current.chat.length || !canRestore(batch, selectSources(current.chat, start, end, { allowEmpty: true }))) return;
             this.status = 'Анализ сцены…';
-            this.activity = { start: batch[0].id, end: batch.at(-1).id, stage: this.status };
+            this.activity = { start, end, stage: this.status };
             this.host.onUpdate?.();
-            this.notify({ type: 'started', start: batch[0].id, end: batch.at(-1).id });
-            ({ run } = await this.controller.analyze({ start: batch[0].id, end: batch.at(-1).id, includeHidden: false, config, key: this.host.getKey() }));
+            this.notify({ type: 'started', start, end });
+            ({ run } = await this.controller.analyze({ start, end, includeHidden: false, config, key: this.host.getKey() }));
             if (!run) { this.notify({ type: 'skipped' }); return; }
             if (config.autoSave) {
                 this.activity.stage = 'Сохранение записей…'; this.host.onUpdate?.();
@@ -60,6 +69,11 @@ export class CanonAutomation {
             this.status = invalid ? `Пауза · ошибок проверки: ${invalid}. Проверьте находки и сбросьте ошибку автоматизации.` : `Готово · ${run.suggestions.length} находок`;
             this.notify({ type: 'completed', ...await this.summary(context, run, saved), ...(invalid ? { invalid } : {}) });
         } catch (error) {
+            if (error instanceof AnalysisSourcesChanged) {
+                this.status = 'Сообщения изменились · ждём актуальный участок';
+                this.host.onSourcesChanged?.();
+                return;
+            }
             this.blocked = true;
             const message = error instanceof Error ? error.message : 'Не удалось выполнить автоматизацию.';
             this.status = `Остановлено: ${message}`;

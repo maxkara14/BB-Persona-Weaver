@@ -8,9 +8,9 @@ import { getTextGenModel } from '../../../textgen-settings.js';
 import { ConnectionManagerRequestService } from '../../shared.js';
 import { createWorldInfoEntry, reloadEditor, updateWorldInfoList, world_names, worldInfoCache } from '../../../world-info.js';
 import { assertCompletionAllowed } from './connections.mjs';
-import { contextIdentity } from './core.mjs';
+import { contextIdentity, rangeCoverage, selectSources, unprocessedRanges } from './core.mjs';
 import { CanonController } from './controller.mjs';
-import { loadState, saveState } from './storage.mjs';
+import { appendRun, loadState, onJournalChange, saveState } from './storage.mjs';
 import { createInterface } from './ui.mjs';
 import { CanonAutomation } from './automation.mjs';
 import { createAndBindBook, personaBookName } from './create-book.mjs';
@@ -19,7 +19,7 @@ import { showAutomationNotice } from './notifications.mjs';
 const NAME = 'Persona-Canon';
 const defaults = { mode: 'current', profileId: '', url: '', customApiKey: '', model: '', timeout: 120, maxTokens: 4096, budget: 32000,
     prompt: '', compressionPrompt: '', saveEvents: false, entryOrderMode: 'manual', entryOrderValue: 100, entryReverseStart: 9999, entryConstant: false, entryVectorized: false, entryExcludeRecursion: false, entryPreventRecursion: false,
-    autoEnabled: false, autoTrigger: 'messages', autoMessages: 20, autoTokens: 4000, autoSave: false };
+    autoEnabled: false, autoTrigger: 'messages', autoMessages: 20, autoTokens: 4000, autoSave: false, showScanBoundary: true };
 // Match Enhance: persist the custom API key with the user's extension settings.
 const getKey = () => settings().customApiKey;
 let refreshView = () => {};
@@ -100,14 +100,17 @@ async function createBookFor(context, name, automatic = false) {
     return created;
 }
 
+const journalKey = identity => JSON.stringify([getCurrentUserHandle(), identity]);
+
 const host = {
     capture, readBook, writeBook,
     notify: event => showAutomationNotice(event, globalThis.toastr, getKey()),
     async ensureBook(context) {
         return createBookFor(context, personaBookName(context.personaName), true);
     },
-    loadState: identity => loadState(JSON.stringify([getCurrentUserHandle(), identity])),
-    saveState: (identity, state) => saveState(JSON.stringify([getCurrentUserHandle(), identity]), state),
+    loadState: identity => loadState(journalKey(identity)),
+    saveState: (identity, state) => saveState(journalKey(identity), state),
+    appendRun: (identity, run) => appendRun(journalKey(identity), run),
     fetch: (...args) => fetch(...args),
     profiles() { try { return ConnectionManagerRequestService.getSupportedProfiles(); } catch { return []; } },
     currentModel() {
@@ -144,7 +147,7 @@ const host = {
     },
 };
 
-const controller = new CanonController(host);
+const controller = new CanonController({ ...host, onStateChanged: scheduleScanBoundaries });
 const uiHost = {
     ...host, settings, getKey, setKey: key => uiHost.saveSettings({ customApiKey: key.trim() }),
     saveSettings(patch) {
@@ -152,6 +155,7 @@ const uiHost = {
         getContext().extensionSettings[NAME] = Object.fromEntries(Object.keys(defaults).map(key => [key, next[key]]));
         saveSettingsDebounced();
         automation.resume();
+        scheduleScanBoundaries();
     },
     automationStatus: () => automation.status,
     automationActivity: () => automation.activity,
@@ -177,14 +181,74 @@ const open = createInterface(controller, uiHost, callback => { refreshView = cal
 const automation = new CanonAutomation(controller, { ...host, settings, getKey,
     notify: event => showAutomationNotice(event, globalThis.toastr, getKey()),
     isGenerating: () => isGenerating() || Boolean(document.querySelector('#persona-canon-dialog[open]')),
+    onSourcesChanged: scheduleAutomation,
     onUpdate: () => { refreshView(); } });
 let autoTimer;
-for (const type of [event_types.MESSAGE_RECEIVED, event_types.GENERATION_ENDED]) if (type) eventSource.on(type, () => {
+function scheduleAutomation() {
     clearTimeout(autoTimer); autoTimer = setTimeout(() => { void automation.tick(); }, 1000);
+}
+
+let boundaryFrame;
+let boundaryRevision = 0;
+function scheduleScanBoundaries() {
+    const revision = ++boundaryRevision;
+    cancelAnimationFrame(boundaryFrame);
+    boundaryFrame = requestAnimationFrame(() => { void renderScanBoundaries(revision); });
+}
+
+async function renderScanBoundaries(revision) {
+    const chatElement = document.getElementById('chat');
+    if (!chatElement) return;
+    let targets = [];
+    let after = false;
+    try {
+        if (settings().showScanBoundary === true && getContext().chat.length) {
+            const context = capture();
+            const state = await controller.state(context);
+            if (revision !== boundaryRevision) return;
+            if (capture().identity === context.identity) {
+                const sources = selectSources(context.chat, 0, context.chat.length - 1, { allowEmpty: true });
+                const coverage = rangeCoverage(context.chat, sources, state.runs);
+                const changed = new Set(coverage.changedIds);
+                if (coverage.covered || changed.size) {
+                    const gaps = unprocessedRanges(sources, new Set(coverage.ids));
+                    const lastVisible = context.chat.findLastIndex(message => message && !message.is_system);
+                    after = !gaps.length && !isGenerating() && sources.at(-1)?.id === lastVisible;
+                    targets = after ? [[lastVisible, 'Проверено до этого сообщения']] : gaps.map(gap =>
+                        [gap[0].id, gap.some(source => changed.has(source.id)) ? 'Участок для повторного анализа' : 'Необработанный участок']);
+                }
+            }
+        }
+    } catch { /* Chats without a persona or an available journal have no markers. */ }
+    if (revision !== boundaryRevision) return;
+    chatElement.querySelectorAll('.pc-scan-boundary').forEach(marker => marker.remove());
+    for (const [id, label] of targets) {
+        const block = chatElement.querySelector(`.mes[mesid="${id}"] > .mes_block`);
+        if (!block) continue;
+        const marker = document.createElement('div');
+        marker.className = 'pc-scan-boundary';
+        marker.textContent = `Persona Weaver · ${label}`;
+        if (after) block.append(marker);
+        else block.prepend(marker);
+    }
+}
+
+for (const type of [event_types.MESSAGE_DELETED, event_types.MESSAGE_EDITED, event_types.MESSAGE_UPDATED, event_types.MESSAGE_SWIPED]) {
+    if (type) eventSource.on(type, () => { scheduleScanBoundaries(); refreshView(); scheduleAutomation(); });
+}
+for (const type of [event_types.MESSAGE_RECEIVED, event_types.GENERATION_ENDED]) {
+    if (type) eventSource.on(type, () => { scheduleScanBoundaries(); refreshView(); scheduleAutomation(); });
+}
+if (event_types.GENERATION_STARTED) eventSource.on(event_types.GENERATION_STARTED, (_type, _options, dryRun) => {
+    if (!dryRun) scheduleScanBoundaries();
 });
+for (const type of [event_types.MORE_MESSAGES_LOADED, event_types.USER_MESSAGE_RENDERED, event_types.CHARACTER_MESSAGE_RENDERED]) {
+    if (type) eventSource.on(type, scheduleScanBoundaries);
+}
 
 function register() {
     document.getElementById('persona-canon-settings')?.remove();
+    scheduleScanBoundaries();
     const menu = document.getElementById('extensionsMenu');
     if (menu && !document.getElementById('persona-canon-menu')) {
         const container = document.createElement('div'); container.className = 'extension_container';
@@ -203,7 +267,19 @@ function register() {
 }
 
 for (const type of [event_types.CHAT_CHANGED, event_types.PERSONA_CHANGED]) eventSource.on(type, () => {
-    controller.cancel(); automation.resume(); refreshView();
+    clearTimeout(autoTimer);
+    controller.cancel(); automation.resume(); refreshView(); scheduleScanBoundaries();
 });
 eventSource.on(event_types.APP_READY, register);
 jQuery(register);
+
+onJournalChange(key => {
+    try {
+        const [account, identity] = JSON.parse(key);
+        if (account !== getCurrentUserHandle() || typeof identity !== 'string') return;
+        controller.invalidateState(identity);
+        if (capture().identity !== identity) return;
+        scheduleScanBoundaries();
+        refreshView();
+    } catch { /* A tab may be between chats or accounts. */ }
+});

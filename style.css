@@ -171,3 +171,21 @@
     #persona-canon-dialog .pc-check { min-height: 44px; }
 }
 @media(prefers-reduced-motion: reduce) { #persona-canon-dialog button.pc-button { transition: none; } }
+.pc-scan-boundary {
+    display: flex;
+    align-items: center;
+    gap: .5em;
+    margin-block: .2em .45em;
+    color: color-mix(in srgb, currentColor 70%, transparent);
+    font-size: .72em;
+    line-height: 1.25;
+}
+
+.pc-scan-boundary::before,
+.pc-scan-boundary::after {
+    content: "";
+    flex: 1 1 auto;
+    min-inline-size: .5em;
+    border-block-start: 1px dashed currentColor;
+    opacity: .5;
+}

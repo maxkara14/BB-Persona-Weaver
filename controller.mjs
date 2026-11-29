@@ -1,4 +1,4 @@
-import { analysisStatus, canRestore, managedEntries, parseResult, rangeCoverage, selectSources, validateSuggestions } from './core.mjs';
+import { analysisStatus, canRestore, hasCurrentScene, managedEntries, messageAnchor, parseResult, rangeCoverage, sceneSourcesAreCurrent, selectSources, validateSuggestions } from './core.mjs';
 import { analysisPrompt } from './prompt.mjs';
 import { requestAnalysis, safeConnection } from './connections.mjs';
 import { parseKeys, validateGeneratedKeys } from './keys.mjs';
@@ -7,9 +7,15 @@ import { assertSectionTarget, customCategory, entryOrder, sectionEntries, sectio
 import { compressionPrompt, compressionResults } from './compression.mjs';
 import { createId as uid } from './ids.mjs';
 
+export class AnalysisSourcesChanged extends Error {
+    constructor() {
+        super('Исходные сообщения или описание персоны изменились во время анализа. Результат не применён.');
+    }
+}
+
 /** All mutations are serialized. The host supplies ST/network/storage adapters. */
 export class CanonController {
-    constructor(host) { this.host = host; this.busy = false; this.abort = null; this.activity = null; this.listeners = new Set(); this.states = new Map(); this.loads = new Map(); }
+    constructor(host) { this.host = host; this.busy = false; this.abort = null; this.activity = null; this.listeners = new Set(); this.states = new Map(); }
 
     subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
 
@@ -27,17 +33,31 @@ export class CanonController {
     }
 
     async state(context) {
-        if (!this.states.has(context.identity)) {
-            if (!this.loads.has(context.identity)) this.loads.set(context.identity, this.host.loadState(context.identity));
-            try { this.states.set(context.identity, await this.loads.get(context.identity)); }
-            finally { this.loads.delete(context.identity); }
+        const { identity } = context;
+        let load = this.states.get(identity);
+        if (!load) {
+            load = this.host.loadState(identity);
+            this.states.set(identity, load);
         }
-        return this.states.get(context.identity);
+        try {
+            return await load;
+        } catch (error) {
+            if (this.states.get(identity) === load) this.invalidateState(identity);
+            throw error;
+        }
+    }
+
+    invalidateState(identity) {
+        this.states.delete(identity);
     }
 
     async persist(context, next) {
-        await this.host.saveState(context.identity, next);
-        this.states.set(context.identity, next);
+        try {
+            await this.host.saveState(context.identity, next);
+        } finally {
+            this.invalidateState(context.identity);
+        }
+        this.host.onStateChanged?.();
     }
 
     async exclusive(work) {
@@ -131,8 +151,17 @@ export class CanonController {
             this.report({ start, end, stage: 'Подготовка запроса…' });
             const state = await this.state(context);
             const sources = selectSources(context.chat, start, end, { includeHidden });
-            const coverage = rangeCoverage(context.chat, sources, state.runs);
-            if (coverage.covered && !force) return { repeated: true, coverage };
+            if (!force && hasCurrentScene(context.chat, sources, state.runs)) {
+                return { repeated: true, coverage: rangeCoverage(context.chat, sources, state.runs) };
+            }
+            const sourceAnchors = Object.fromEntries(sources.map(source => [source.id, messageAnchor(context.chat[source.id])]));
+            const assertSources = () => {
+                const current = this.assertContext(context);
+                if (current.description !== context.description
+                    || !sceneSourcesAreCurrent(current.chat, { start, end, includeHidden, sources, sourceAnchors })) {
+                    throw new AnalysisSourcesChanged();
+                }
+            };
             const book = context.book ? await this.host.readBook(context.book) : { entries: {} };
             this.assertContext(context); abort.signal.throwIfAborted();
             const entries = managedEntries(book, context.persona);
@@ -143,14 +172,19 @@ export class CanonController {
             if (inputTokens > this.host.contextLimit() - config.maxTokens) throw new Error('Запрос и ответ не помещаются в выбранный бюджет контекста. Уменьшите диапазон или измените бюджет.');
             const connection = safeConnection(config, this.host);
             abort.signal.throwIfAborted();
+            assertSources();
             this.report({ start, end, stage: 'Ожидание ответа модели…' });
-            const text = await requestAnalysis(this.host, config, key, prompt, abort);
+            let text;
+            try {
+                text = await requestAnalysis(this.host, config, key, prompt, abort);
+            } catch (error) {
+                abort.signal.throwIfAborted();
+                assertSources();
+                throw error;
+            }
             abort.signal.throwIfAborted();
             this.report({ start, end, stage: 'Проверка ответа…' });
-            const current = this.assertContext(context);
-            if (current.description !== context.description || !canRestore(selectSources(current.chat, start, end, { includeHidden }), sources)) {
-                throw new Error('Исходные сообщения или описание персоны изменились во время анализа. Результат не применён.');
-            }
+            assertSources();
             const result = parseResult(text);
             const analysisOutcome = analysisStatus(result);
             const validationIssues = [];
@@ -167,7 +201,7 @@ export class CanonController {
                 entries: entries.map(entry => ({ id: String(entry.uid), content: entry.content })) });
             const suggestions = sectionSuggestions(validated, entries, context.personaName);
             const run = { id: uid(), book: context.book, context: context.identity, persona: context.persona,
-                chatName: context.chatName, description: context.description, start, end, includeHidden, sources,
+                chatName: context.chatName, description: context.description, start, end, includeHidden, sources, sourceAnchors,
                 date: new Date().toISOString(), rules: 1, sectionVersion: 1, connection, inputTokens, validationIssues, analysisOutcome, analysisReason: typeof result.reason === 'string' ? result.reason.slice(0, 2000) : '',
                 baselines: Object.fromEntries(entries.map(entry => [String(entry.uid), entry])),
                 suggestions: suggestions.map(suggestion => {
@@ -181,8 +215,9 @@ export class CanonController {
                         preventRecursion: previous?.preventRecursion ?? config.entryPreventRecursion ?? false };
                 }),
             };
-            const next = structuredClone(state); next.runs.push(run);
-            await this.persist(context, next);
+            await this.host.appendRun(context.identity, run);
+            this.invalidateState(context.identity);
+            this.host.onStateChanged?.();
             return { run };
         });
     }
@@ -218,7 +253,7 @@ export class CanonController {
             const suggestion = run?.suggestions.find(item => item.id === suggestionId);
             if (!suggestion || suggestion.status !== 'pending' || !suggestion.keywordIssue) throw new Error('Повторная генерация ключей этой находки недоступна.');
             if (run.book !== context.book || run.description !== context.description
-                || !canRestore(selectSources(context.chat, run.start, run.end, { includeHidden: run.includeHidden }), run.sources)) throw new Error('Источники или лорбук изменились. Нужен повторный анализ.');
+                || !sceneSourcesAreCurrent(context.chat, run)) throw new Error('Источники или лорбук изменились. Нужен повторный анализ.');
             if (state.history.some(item => item.status === 'prepared' && item.suggestionId === suggestionId)) throw new Error('Сначала проверьте незавершённую запись в истории.');
             const abort = this.abort = new AbortController();
             this.report({ start: run.start, end: run.end, stage: 'Генерация ключей RU / EN…' });
@@ -231,7 +266,7 @@ export class CanonController {
             const answer = await requestAnalysis(this.host, config, key, prompt, abort);
             abort.signal.throwIfAborted();
             const current = this.assertContext(context);
-            if (current.description !== context.description || !canRestore(selectSources(current.chat, run.start, run.end, { includeHidden: run.includeHidden }), run.sources)) throw new Error('Исходные сообщения изменились. Ключи не применены.');
+            if (current.description !== context.description || !sceneSourcesAreCurrent(current.chat, run)) throw new Error('Исходные сообщения изменились. Ключи не применены.');
             const keys = parseResult(answer)?.keywords;
             validateGeneratedKeys(keys);
             const next = structuredClone(state);
@@ -289,8 +324,10 @@ export class CanonController {
             if (automatic && suggestion.requiresCategoryApproval) throw new Error('Новая категория требует ручного подтверждения.');
             if (run.sectionVersion !== 1) throw new Error('Эта находка создана до перехода на записи по разделам. Повторите анализ.');
             if (!normalizeSpaces(suggestion.content).trim()) throw new Error('Текст записи не может быть пустым.');
+            const sourcesCurrent = sceneSourcesAreCurrent(context.chat, run);
+            if (automatic && !sourcesCurrent) throw new AnalysisSourcesChanged();
             if (run.book !== context.book || run.description !== context.description
-                || !canRestore(selectSources(context.chat, run.start, run.end, { includeHidden: run.includeHidden }), run.sources)) {
+                || !sourcesCurrent) {
                 throw new Error('Источники, персона или книга изменились после анализа. Нужен повторный анализ.');
             }
             if (!context.book) {
@@ -348,7 +385,7 @@ export class CanonController {
             if (operation.kind === 'apply') {
                 const run = (await this.state(context)).runs.find(item => item.id === operation.runId);
                 const latest = this.assertContext(context);
-                if (!run || latest.description !== run.description || !canRestore(selectSources(latest.chat, run.start, run.end, { includeHidden: run.includeHidden }), run.sources)) {
+                if (!run || latest.description !== run.description || !sceneSourcesAreCurrent(latest.chat, run)) {
                     throw new Error('Источники изменились. Незавершённая правка не будет применена; выполните новый анализ.');
                 }
                 if (operation.after?.personaCanon?.section) {

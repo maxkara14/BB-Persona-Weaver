@@ -4,6 +4,13 @@
 
 ## Русский
 
+### Зачёт анализа и журнал между вкладками — 29 ноября 2026 (без изменения версии)
+
+- После удаления или реролла неизменённые сообщения сохраняют зачёт. Если ответ модели пришёл после изменения источников, Weaver отбрасывает результат и продолжает автоанализ.
+- Короткий пропуск в старой части чата больше не задерживает автоанализ новых сообщений. Если новый ответ проанализирован отдельно, сцену с устаревшими находками можно повторно проанализировать целиком обычной кнопкой.
+- Добавлен отключаемый пунктир в чате. При совпадении границ линия Weaver отображается ниже линии Memory Books.
+- Результаты анализа в разных вкладках дописываются к общему журналу IndexedDB. Открытые вкладки обновляют журнал, а запись из устаревшей копии отклоняется.
+
 ### Описания навыков — 19 ноября 2026 (без изменения версии)
 
 - Общий промпт просит описывать, что персонаж умеет и за счёт чего, опираясь на подтверждённые детали. Без Хроники событий сохраняется только контекст, нужный для понимания навыка.
@@ -73,6 +80,13 @@
 - Защита от применения устаревших результатов после смены чата или изменения исходных сообщений.
 
 ## English
+
+### Analysis coverage and the shared tab journal — November 29, 2026 (no version change)
+
+- Unchanged messages retain coverage after deletion or rerolls. Weaver discards results that arrive after the source messages change and keeps automatic analysis enabled.
+- Short gaps in older chat history no longer delay automatic analysis of new messages. If a replacement reply was analyzed separately, the regular Analyze button can still rerun the full scene with stale findings.
+- Added an optional dashed divider in the chat. When both dividers mark the same message, the Weaver divider appears below Memory Books.
+- Analyses from different tabs are appended to the shared IndexedDB journal. Open tabs refresh the journal, and writes based on a stale copy are rejected.
 
 ### Skill descriptions — November 19, 2026 (no version change)
 

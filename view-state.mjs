@@ -1,7 +1,7 @@
 // Display limits never prune the journal or change scene coverage.
-export function resultPage(runs, filter = 'all', page = 0) {
+export function resultPage(runs, filter = 'all', page = 0, isCurrent = () => true) {
     const matches = [...runs].reverse().filter(run => filter === 'pending'
-        ? run.suggestions.some(item => item.status === 'pending')
+        ? run.suggestions.some(item => item.status === 'pending') && isCurrent(run)
         : filter === 'findings' ? run.suggestions.length > 0 || run.validationIssues?.length > 0 : true);
     const pages = Math.max(1, Math.ceil(matches.length / 20));
     const current = Math.min(Math.max(0, page), pages - 1);
