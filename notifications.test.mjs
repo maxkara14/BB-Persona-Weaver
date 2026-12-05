@@ -12,7 +12,11 @@ function fixture() {
         suggestions: [{ id: 'a', status: 'pending' }, { id: 'b', status: 'pending', conflict: true }, { id: 'c', status: 'pending', modelAuthored: true }] };
     const state = { runs: [], history: [] };
     const controller = { busy: false, state: async () => state, assertContext() {},
-        analyze: async () => { state.runs.push(run); return { run }; },
+        analyze: async ({ start, end, onAutomaticRange }) => {
+            onAutomaticRange(start, end);
+            state.runs.push(run);
+            return { run };
+        },
         apply: async (runId, id) => { run.suggestions.find(item => item.id === id).status = 'applied'; } };
     const host = { settings: () => config, capture: () => context, isGenerating: () => false, getKey: () => '',
         countTokens: async () => 100, notify: event => notices.push(event) };

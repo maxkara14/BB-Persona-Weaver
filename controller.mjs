@@ -144,17 +144,17 @@ export class CanonController {
         });
     }
 
-    async analyze({ start, end, includeHidden, force, config, key }) {
+    async analyze({ start, end, includeHidden, force, config, key, onAutomaticRange }) {
         return this.exclusive(async () => {
             const context = this.host.capture();
             const abort = this.abort = new AbortController();
             this.report({ start, end, stage: 'Подготовка запроса…' });
             const state = await this.state(context);
-            const sources = selectSources(context.chat, start, end, { includeHidden });
+            let sources = selectSources(context.chat, start, end, { includeHidden });
             if (!force && hasCurrentScene(context.chat, sources, state.runs)) {
                 return { repeated: true, coverage: rangeCoverage(context.chat, sources, state.runs) };
             }
-            const sourceAnchors = Object.fromEntries(sources.map(source => [source.id, messageAnchor(context.chat[source.id])]));
+            let sourceAnchors = Object.fromEntries(sources.map(source => [source.id, messageAnchor(context.chat[source.id])]));
             const assertSources = () => {
                 const current = this.assertContext(context);
                 if (current.description !== context.description
@@ -166,13 +166,42 @@ export class CanonController {
             this.assertContext(context); abort.signal.throwIfAborted();
             const entries = managedEntries(book, context.persona);
             sectionEntries(entries);
-            const prompt = analysisPrompt(context, sources, entries, config.prompt, { saveEvents: config.saveEvents === true });
-            const inputTokens = await this.host.countTokens(JSON.stringify(prompt));
+            const budget = this.host.contextLimit() - config.maxTokens;
+            const estimate = async scene => {
+                const prompt = analysisPrompt(context, scene, entries, config.prompt, { saveEvents: config.saveEvents === true });
+                const tokens = await this.host.countTokens(JSON.stringify(prompt));
+                abort.signal.throwIfAborted();
+                return { prompt, tokens };
+            };
+            let request = await estimate(sources);
+            assertSources();
+            if (request.tokens > budget && onAutomaticRange && sources.length > 1) {
+                let low = 1, high = sources.length - 1, fittedLength = 0;
+                while (low <= high) {
+                    const length = Math.floor((low + high) / 2);
+                    const candidate = await estimate(sources.slice(0, length));
+                    if (candidate.tokens <= budget) {
+                        request = candidate;
+                        fittedLength = length;
+                        low = length + 1;
+                    } else {
+                        high = length - 1;
+                    }
+                }
+                assertSources();
+                if (fittedLength) {
+                    sources = sources.slice(0, fittedLength);
+                    end = sources.at(-1).id;
+                    sourceAnchors = Object.fromEntries(sources.map(({ id }) => [id, sourceAnchors[id]]));
+                }
+            }
+            const { prompt, tokens: inputTokens } = request;
             this.host.onEstimate?.(inputTokens);
-            if (inputTokens > this.host.contextLimit() - config.maxTokens) throw new Error('Запрос и ответ не помещаются в выбранный бюджет контекста. Уменьшите диапазон или измените бюджет.');
+            if (inputTokens > budget) throw new Error('Запрос и ответ не помещаются в выбранный бюджет контекста. Уменьшите диапазон или измените бюджет.');
             const connection = safeConnection(config, this.host);
             abort.signal.throwIfAborted();
             assertSources();
+            onAutomaticRange?.(start, end);
             this.report({ start, end, stage: 'Ожидание ответа модели…' });
             let text;
             try {

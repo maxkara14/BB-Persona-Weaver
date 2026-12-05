@@ -3,6 +3,7 @@
  * Uses an existing Playwright installation; does not add a runtime dependency.
  */
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { readFile, mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -19,6 +20,8 @@ const hasOverflow = node => [node, ...node.querySelectorAll('.pc-body,.pc-panel,
     .some(surface => surface.getClientRects().length && surface.scrollWidth > surface.clientWidth + 1);
 const bookNames = new Set(['Канон']);
 let book = { entries: {} }, bookExists = true, readDelay = 0, writes = 0, customCalls = 0;
+let simulateConcurrentEdit = false;
+const bookRevision = () => createHash('sha256').update(JSON.stringify(book)).digest('hex');
 const answer = { suggestions: [{ target: null, category: 'skills', title: 'Навыки',
     content: 'Умеет зашивать раны.', keywords: ['/раны/iu', '/wounds/iu'], reason: 'Прямое утверждение. <img src=x onerror=alert(1)>', conflict: false,
     evidence: [{ messageId: 0, quote: 'Мать научила меня зашивать раны.' }] }] };
@@ -30,7 +33,7 @@ const modules = {
     '/scripts/user.js': 'export const getCurrentUserHandle=()=>"fixture-account";',
     '/scripts/openai.js': 'export const getChatCompletionModel=()=>"fixture-current";',
     '/scripts/textgen-settings.js': 'export const getTextGenModel=()=>"fixture-text-current";',
-    '/scripts/extensions/shared.js': 'export class ConnectionManagerRequestService { static getSupportedProfiles(){return window.fixture.profiles} static constructPrompt(messages,id){return id==="text"?JSON.stringify(messages):messages} static async sendRequest(id,prompt,max,options){ if(id==="text"&&typeof prompt!=="string")throw Error("bad text prompt"); window.fixture.profileCalls++; return {content:JSON.stringify(window.fixture.answer)}; }}',
+    '/scripts/extensions/shared.js': 'export class ConnectionManagerRequestService { static getSupportedProfiles(){return window.fixture.profiles} static getProfile(id){return window.fixture.profiles.find(profile=>profile.id===id);} static validateProfile(profile){return {selected:profile.api || "textgenerationwebui"};} static constructPrompt(messages,id){return id==="text"?JSON.stringify(messages):messages} static async sendRequest(id,prompt,max,options){ if(id==="text"&&typeof prompt!=="string")throw Error("bad text prompt"); window.fixture.profileCalls++; const choice={message:{content:JSON.stringify(window.fixture.answer)},...window.fixture.profileChoice}; return options.extractData ? {content:choice.message.content} : {choices:[choice]}; }}',
     '/scripts/world-info.js': 'export const world_names=["Канон"]; export const worldInfoCache=new Map(); export const updateWorldInfoList=async()=>{}; export const reloadEditor=()=>{}; export function createWorldInfoEntry(name,data){const uid=Math.max(-1,...Object.keys(data.entries).map(Number))+1; return data.entries[uid]={uid,key:[],keysecondary:[],content:"",comment:"",constant:false,disable:false,order:100,position:0,probability:100};}',
 };
 const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><style>
@@ -38,7 +41,7 @@ body{margin:0;background:#181a1d;color:#eeeae2;font:16px/1.5 "Segoe UI",sans-ser
 </style><link rel="stylesheet" href="/scripts/extensions/third-party/BB-Persona-Weaver/style.css"></head><body><div id="extensions_settings2"></div><div id="extensionsMenu"></div><button id="extensionsMenuButton">Меню</button><div id="chat"><div class="mes" mesid="0">Мать научила меня зашивать раны.</div></div><script>
 const listeners=new Map();
 window.fixture={calls:0,profileCalls:0,answer:${JSON.stringify(answer)},profiles:[{id:'text',name:'Текстовый профиль',model:'fixture-text'}],
-types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',GENERATION_STARTED:'generation_started',GENERATION_ENDED:'generation_ended',MESSAGE_SWIPED:'message_swiped',MESSAGE_DELETED:'message_deleted',MORE_MESSAGES_LOADED:'more_messages_loaded'},
+types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',GENERATION_STARTED:'generation_started',GENERATION_ENDED:'generation_ended',GROUP_WRAPPER_FINISHED:'group_wrapper_finished',MESSAGE_SWIPED:'message_swiped',MESSAGE_DELETED:'message_deleted',MORE_MESSAGES_LOADED:'more_messages_loaded'},
 events:{on(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).push(fn)},makeFirst(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).unshift(fn)},async emit(type,...args){for(const fn of listeners.get(type)||[])await fn(...args)},removeListener(){}},
 power:{persona_description_lorebook:'Канон',persona_description:'Краткое ядро.',reasoning:{},persona_descriptions:{'aya.png':{lorebook:'Канон'}}},
 ctx:{chat:[{mes:'Мать научила меня зашивать раны.',is_user:true,name:'Ая'},{mes:'Она взяла иглу.',name:'Рассказчик',swipe_id:0}],chatMetadata:{integrity:'fixture-a'},characters:[{avatar:'npc.png'}],characterId:0,groupId:null,name1:'Ая',mainApi:'openai',onlineStatus:'connected',maxContext:32000,
@@ -61,14 +64,27 @@ const server = createServer(async (req, res) => {
         } else if (path === '/memory-books.css') {
             type = 'text/css'; content = memoryBoundaryCss;
         } else if (path === '/api/worldinfo/list') {
+            res.setHeader('X-World-Info-Conditional-Edit', '1');
             type = 'application/json'; content = JSON.stringify(bookExists ? [...bookNames].map(file_id => ({file_id})) : []);
         } else if (path === '/api/worldinfo/get' || path === '/api/worldinfo/edit') {
             let text = ''; for await (const chunk of req) text += chunk;
             const data = JSON.parse(text);
-            assert.ok(data.name === 'Канон' || data.name.startsWith('Persona Weaver ')); if(path.endsWith('/edit')) bookNames.add(data.name);
+            assert.ok(data.name === 'Канон' || data.name.startsWith('Persona Weaver '));
             type = 'application/json';
-            if (path.endsWith('/edit')) { book = data.data; writes++; content = '{"ok":true}'; }
-            else { if(readDelay) await new Promise(resolve => setTimeout(resolve,readDelay)); content = JSON.stringify(book); }
+            if (path.endsWith('/edit')) {
+                if (simulateConcurrentEdit) {
+                    simulateConcurrentEdit = false;
+                    book = { ...book, extensions: { editFromAnotherClient: true } };
+                }
+                if (data.expectedRevision !== (bookNames.has(data.name) ? bookRevision() : null)) {
+                    res.writeHead(409).end(); return;
+                }
+                bookNames.add(data.name); book = data.data; writes++; content = '{"ok":true}';
+            } else {
+                if (readDelay) await new Promise(resolve => setTimeout(resolve, readDelay));
+                res.setHeader('X-World-Info-Revision', bookRevision());
+                content = JSON.stringify(book);
+            }
         } else { res.writeHead(404).end(); return; }
         res.writeHead(200, { 'Content-Type': type }); res.end(content);
     } catch { res.writeHead(500).end(); }
@@ -93,7 +109,7 @@ try {
     await failedReply.evaluate(async () => {
         const { events, types } = fixture;
         await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
-        fixture.ctx.chat.push({ mes: 'Partial reply' });
+        fixture.ctx.chat.push({ mes: 'Partial reply', send_date: '2026-12-04T05:30:01Z', gen_started: '2026-12-04T05:30:00Z' });
         fixture.setStreamingProcessor({ messageId: 10, isStopped: true });
         await events.emit(types.GENERATION_ENDED, fixture.ctx.chat.length);
         fixture.setStreamingProcessor(null);
@@ -104,13 +120,74 @@ try {
     await failedReply.evaluate(async () => {
         const { events, types } = fixture;
         await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
-        fixture.ctx.chat[10].mes = 'A successful reply';
-        await events.emit(types.MESSAGE_RECEIVED, 10, 'normal');
+        const reply = { mes: 'A successful non-streaming reply' };
+        fixture.ctx.chat.push(reply);
+        fixture.generating = true;
+        await events.emit(types.MESSAGE_RECEIVED, 11, 'normal');
+        // The real saveReply initializes the first swipe only after MESSAGE_RECEIVED.
+        Object.assign(reply, { swipe_id: 0, swipes: [reply.mes] });
+        fixture.generating = false;
         await events.emit(types.GENERATION_ENDED, fixture.ctx.chat.length);
     });
     await failedReply.waitForFunction(() => fixture.notices.some(notice => notice.title.includes('Автоанализ завершён')));
     assert.equal(await failedReply.evaluate(() => fixture.calls), 1);
+    assert.equal(await failedReply.evaluate(() => JSON.stringify(fixture.lastPrompt).includes('Partial reply')), false);
+    const savedChat = await failedReply.evaluate(() => fixture.ctx.chat);
+    await failedReply.reload();
+    await failedReply.evaluate(async chat => {
+        const { events, types, ctx } = fixture;
+        ctx.chat = [...chat, { mes: 'Successful reply after reload', swipe_id: 0 }];
+        ctx.extensionSettings['Persona-Canon'] = { autoEnabled: true, autoMessages: 1 };
+        fixture.answer = { status: 'no_changes', reason: 'No new facts.', suggestions: [] };
+        await events.emit(types.MESSAGE_RECEIVED, ctx.chat.length - 1, 'normal');
+        await events.emit(types.GENERATION_ENDED, ctx.chat.length);
+    }, savedChat);
+    await failedReply.waitForFunction(() => fixture.notices.some(notice => notice.title.includes('Автоанализ завершён')));
+    const promptAfterReload = await failedReply.evaluate(() => JSON.stringify(fixture.lastPrompt));
+    assert.ok(promptAfterReload.includes('Successful reply after reload'));
+    assert.ok(!promptAfterReload.includes('Partial reply'));
     await failedReply.close();
+
+    const groupReply = await browser.newPage();
+    await groupReply.goto(`http://127.0.0.1:${server.address().port}`);
+    await groupReply.evaluate(async () => {
+        const { events, types, ctx } = fixture;
+        ctx.groupId = 'group';
+        ctx.extensionSettings['Persona-Canon'] = { autoEnabled: true, autoMessages: 1 };
+        fixture.answer = { status: 'no_changes', reason: 'No new facts.', suggestions: [] };
+        fixture.generating = true;
+        ctx.chat.push({ mes: 'Last group member reply', swipe_id: 0 });
+        await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
+        await events.emit(types.GENERATION_ENDED, ctx.chat.length);
+        await events.emit(types.MESSAGE_RECEIVED, 2, 'normal');
+    });
+    await groupReply.waitForTimeout(1200);
+    assert.equal(await groupReply.evaluate(() => fixture.calls), 0);
+    await groupReply.evaluate(async () => {
+        fixture.generating = false;
+        await fixture.events.emit(fixture.types.GROUP_WRAPPER_FINISHED);
+    });
+    await groupReply.waitForFunction(() => fixture.notices.some(notice => notice.title.includes('Автоанализ завершён')));
+    assert.equal(await groupReply.evaluate(() => fixture.calls), 1);
+    assert.equal(await groupReply.evaluate(() => JSON.stringify(fixture.lastPrompt).includes('Last group member reply')), true);
+    await groupReply.close();
+
+    for (const [finishReason, errorText] of [['length', 'Ответ обрезан'], ['content_filter', 'отказе или фильтрации']]) {
+        const page = await browser.newPage();
+        await page.goto(`http://127.0.0.1:${server.address().port}`);
+        await page.evaluate(async finishReason => {
+            const { events, types, ctx } = fixture;
+            ctx.extensionSettings['Persona-Canon'] = { mode: 'profile', profileId: 'text', autoEnabled: true, autoMessages: 1 };
+            fixture.answer = { status: 'no_changes', reason: 'Looks valid.', suggestions: [] };
+            fixture.profileChoice = { finish_reason: finishReason };
+            await events.emit(types.MESSAGE_RECEIVED, 1, 'normal');
+            await events.emit(types.GENERATION_ENDED, ctx.chat.length);
+        }, finishReason);
+        await page.waitForFunction(text => fixture.notices.some(notice => notice.level === 'error' && notice.message.includes(text)), errorText);
+        assert.equal(await page.evaluate(() => fixture.profileCalls), 1);
+        assert.equal(await page.evaluate(() => fixture.notices.some(notice => notice.title.includes('Автоанализ завершён'))), false);
+        await page.close();
+    }
 
     const shared = await browser.newContext();
     try {
@@ -320,8 +397,16 @@ try {
     await page.locator('.pc-item').first().click();
     await page.getByLabel('Предлагаемый текст', { exact: true }).waitFor({ state: 'visible' });
     if (screenshotDir) await page.screenshot({ path: join(screenshotDir, 'persona-canon-live-mobile.png') });
+    simulateConcurrentEdit = true;
     await page.getByRole('button', { name: 'Принять и сохранить', exact: true }).click();
-    await page.getByText('Правка сохранена в лорбук.', { exact: true }).waitFor();
+    await page.getByText('Лорбук изменился в другой вкладке или на другом устройстве.', { exact: false }).waitFor();
+    assert.equal(writes, 0, 'A stale snapshot cannot overwrite the concurrent change');
+    await page.getByRole('tab', { name: 'История', exact: true }).click();
+    await page.getByRole('button', { name: 'Проверить / повторить незавершённую запись', exact: true }).click();
+    await page.getByText('Состояние операции проверено.', { exact: true }).waitFor();
+    assert.equal(book.extensions.editFromAnotherClient, true);
+    await page.getByRole('tab', { name: 'Находки', exact: true }).click();
+    await page.locator('.pc-review').waitFor();
     assert.equal(writes, 1); assert.equal(book.entries[0].content, 'Правка пользователя сохранена.');
     assert.equal(book.entries[0].comment, 'Навыки Ая', 'Saved entry title is the section plus persona, not a model-selected topic');
     assert.equal(book.entries[0].disable, false); assert.equal(book.entries[0].personaCanon.origins[0].kind, 'chat');

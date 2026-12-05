@@ -68,6 +68,8 @@ Unless automatic saving is enabled, analysis alone does not change the lorebook.
 
 Open **⚙ → «Лорбук персоны» → «Создать лорбук»**, enter a name and click **«Создать и привязать»** (Create and bind).
 
+Creating or editing a book through Weaver requires server-side lorebook revision checks. If the book changes while you save, open History and review the unfinished operation. Weaver can apply it to the latest version if the target entry and sources are still current.
+
 Existing names are rejected instead of overwritten. A context change before binding prevents attaching the book to another persona. The previously bound book is not deleted.
 
 ## 🧠 What becomes canon
@@ -139,6 +141,8 @@ Under **⚙ → «Автосоздание записей»**:
 3. Optionally enable saving validated suggestions automatically.
 
 Automation runs **after replies, while the Weaver window is closed**. Without automatic saving, suggestions wait in the queue. Conflicts and details based on model-authored messages always require manual review.
+
+If a pending range exceeds the context budget, automation takes the initial portion that fits. The remaining messages count toward subsequent runs.
 
 Successfully processed messages are not requested again without an explicit rerun. An error pauses automatic retries; after fixing it, reset the automation error in settings. Processing resumes after the next reply.
 

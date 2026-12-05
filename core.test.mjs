@@ -165,17 +165,27 @@ test('informational labels combine multiple chats and general origins without al
 });
 
 test('coverage preserves unchanged messages from empty-result runs after an edit or deletion', () => {
-    const run = { start: 0, end: 1, sources, includeHidden: false, suggestions: [] };
-    assert.equal(rangeCoverage(chat, sources, [run]).status, 'done');
-    assert.equal(rangeCoverage(chat, selectSources(chat, 0, 2, { includeHidden: true }), [run]).status, 'partial');
-    const changed = structuredClone(chat); changed[1].mes = 'Изменено';
+    const datedChat = chat.map((message, id) => ({ ...message, send_date: `original-${id}` }));
+    const run = { start: 0, end: 1, sources, sourceAnchors: { 0: 'original-0', 1: 'original-1' }, includeHidden: false, suggestions: [] };
+    assert.equal(rangeCoverage(datedChat, sources, [run]).status, 'done');
+    assert.equal(rangeCoverage(datedChat, selectSources(datedChat, 0, 2, { includeHidden: true }), [run]).status, 'partial');
+    const changed = structuredClone(datedChat); changed[1].mes = 'Изменено';
     assert.deepEqual(rangeCoverage(changed, selectSources(changed, 0, 1), [run]),
         { status: 'partial', covered: 1, total: 2, ids: [0], changedIds: [1] });
-    const shifted = chat.slice(1);
+    const shifted = datedChat.slice(1);
     assert.deepEqual(rangeCoverage(shifted, selectSources(shifted, 0, 0), [run]).ids, [0]);
     assert.equal(rangeCoverage(chat, sources, []).status, 'new');
-    const appended = [...chat, { mes: 'Следующая сцена', is_user: true }];
+    const appended = [...datedChat, { mes: 'Следующая сцена', is_user: true }];
     assert.equal(rangeCoverage(appended, selectSources(appended, 0, 1), [run]).status, 'done');
+});
+
+test('legacy coverage keeps original positions without crediting a new identical message after deletion', () => {
+    const run = { start: 0, end: 1, sources, suggestions: [] };
+    assert.deepEqual(rangeCoverage(chat, sources, [run]).ids, [0, 1]);
+    const replaced = [...chat.slice(1, 2), { ...chat[0], send_date: 'brand-new' }];
+    assert.deepEqual(rangeCoverage(replaced, selectSources(replaced, 0, 1), [run]).ids, []);
+    const changed = [{ ...chat[0] }, { ...chat[1], mes: 'Изменено' }];
+    assert.deepEqual(rangeCoverage(changed, selectSources(changed, 0, 1), [run]).ids, [0]);
 });
 
 test('rollback compares full record, tolerates key order and detects later manual edits', () => {

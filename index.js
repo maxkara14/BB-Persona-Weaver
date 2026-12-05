@@ -8,9 +8,9 @@ import { getTextGenModel } from '../../../textgen-settings.js';
 import { ConnectionManagerRequestService } from '../../shared.js';
 import { createWorldInfoEntry, reloadEditor, updateWorldInfoList, world_names, worldInfoCache } from '../../../world-info.js';
 import { assertCompletionAllowed } from './connections.mjs';
-import { contextIdentity, rangeCoverage, selectSources, sourcesAreCurrent, unprocessedRanges } from './core.mjs';
+import { contextIdentity, rangeCoverage, replyGenerationKey, selectSources, sourcesAreCurrent, unprocessedRanges } from './core.mjs';
 import { CanonController } from './controller.mjs';
-import { appendRun, loadState, onJournalChange, saveState } from './storage.mjs';
+import { appendFailedReply, appendRun, loadState, onJournalChange, saveState } from './storage.mjs';
 import { createInterface } from './ui.mjs';
 import { CanonAutomation } from './automation.mjs';
 import { createAndBindBook, personaBookName } from './create-book.mjs';
@@ -49,6 +49,8 @@ function capture() {
     };
 }
 
+const bookRevisions = new WeakMap();
+
 async function readBook(name) {
     // /get returns {entries:{}} even for a missing file. Check existence first
     // so a deleted/renamed book cannot be silently recreated by an edit.
@@ -61,15 +63,20 @@ async function readBook(name) {
     if (!response.ok) throw new Error(`Не удалось прочитать лорбук: HTTP ${response.status}.`);
     const data = await response.json();
     if (!data || typeof data.entries !== 'object' || Array.isArray(data.entries) || data.entries === null) throw new Error('Некорректный формат лорбука.');
+    const revision = response.headers.get('X-World-Info-Revision');
+    if (revision) bookRevisions.set(data, revision);
+    else if (listing.headers.get('X-World-Info-Conditional-Edit') === '1') throw new Error('Лорбук исчез во время загрузки. Обновите привязку.');
     return data;
 }
 
-async function writeBook(name, book) {
+async function writeBook(name, book, expectedRevision = bookRevisions.get(book)) {
+    if (expectedRevision === undefined) throw new Error('Для безопасной записи нужна поддержка проверки версии лорбука на сервере SillyTavern.');
     let response;
     try {
         response = await fetch('/api/worldinfo/edit', { method: 'POST', headers: getContext().getRequestHeaders(),
-            body: JSON.stringify({ name, data: book }) });
+            body: JSON.stringify({ name, data: book, expectedRevision }) });
     } catch { throw new Error('Ответ сохранения не получен. Проверьте операцию в истории перед повтором.'); }
+    if (response.status === 409) throw new Error('Лорбук изменился в другой вкладке или на другом устройстве. Проверьте операцию в истории перед повтором.');
     if (!response.ok) throw new Error(`Лорбук не сохранён: HTTP ${response.status}. Операция осталась в истории.`);
     if ((await response.json()).ok !== true) throw new Error('Сервер не подтвердил запись. Проверьте операцию в истории.');
     worldInfoCache.set(name, book);
@@ -83,12 +90,13 @@ async function createBookFor(context, name, automatic = false) {
         async list() {
             const response = await fetch('/api/worldinfo/list', { method: 'POST', cache: 'no-store', headers: getContext().getRequestHeaders() });
             if (!response.ok) throw new Error('Не удалось проверить список лорбуков.');
+            if (response.headers.get('X-World-Info-Conditional-Edit') !== '1') throw new Error('Для безопасного создания лорбука обновите сервер SillyTavern с поддержкой проверки версии.');
             const books = await response.json();
             if (!Array.isArray(books) || !books.every(book => typeof book.file_id === 'string')) throw new Error('Некорректный список лорбуков.');
             return books.map(book => book.file_id);
         },
         assertCurrent: () => controller.assertContext(context),
-        write: writeBook,
+        write: (name, book) => writeBook(name, book, null),
         async bind(name) {
             getOrCreatePersonaDescriptor().lorebook = name;
             power_user.persona_description_lorebook = name;
@@ -101,6 +109,8 @@ async function createBookFor(context, name, automatic = false) {
 }
 
 const journalKey = identity => JSON.stringify([getCurrentUserHandle(), identity]);
+// Keep failure markers separate so recording a stopped stream cannot conflict with a journal edit.
+const failureLogKey = identity => JSON.stringify([getCurrentUserHandle(), identity, 'failed-replies']);
 
 const host = {
     capture, readBook, writeBook,
@@ -120,10 +130,14 @@ const host = {
     countTokens: text => getContext().getTokenCountAsync(text),
     contextLimit() { const config = settings(); return config.mode === 'current' ? Math.min(config.budget, getContext().maxContext || config.budget) : config.budget; },
     makeEntry: book => createWorldInfoEntry('', book),
-    profileRequest(id, messages, maxTokens, signal) {
+    async profileRequest(id, messages, maxTokens, signal) {
         const literal = messages.map(message => ({ ...message, content: message.content.replace(/\{\{/g, '{\u200b{') }));
         const prompt = ConnectionManagerRequestService.constructPrompt(literal, id);
-        return ConnectionManagerRequestService.sendRequest(id, prompt, maxTokens, { stream: false, signal, extractData: true });
+        const profile = ConnectionManagerRequestService.getProfile(id);
+        const api = ConnectionManagerRequestService.validateProfile(profile).selected;
+        const data = await ConnectionManagerRequestService.sendRequest(id, prompt, maxTokens, { stream: false, signal, extractData: false });
+        assertCompletionAllowed(data);
+        return getContext().extractMessageFromData(data, api);
     },
     async currentRequest(messages, maxTokens, signal) {
         const ctx = getContext();
@@ -139,7 +153,6 @@ const host = {
             const data = await ctx.generateRawData({ prompt, api, responseLength: maxTokens });
             signal.throwIfAborted();
             assertCompletionAllowed(data);
-            if (data?.choices?.[0]?.finish_reason === 'length') throw new Error('Ответ обрезан.');
             let content = ctx.extractMessageFromData(data, api);
             if (ctx.powerUserSettings.reasoning?.auto_parse) content = ctx.parseReasoningFromString(content)?.content ?? content;
             return content;
@@ -180,6 +193,14 @@ const uiHost = {
 const open = createInterface(controller, uiHost, callback => { refreshView = callback; });
 const automation = new CanonAutomation(controller, { ...host, settings, getKey,
     notify: event => showAutomationNotice(event, globalThis.toastr, getKey()),
+    isChatGenerating: isGenerating,
+    isFailedReply(message) {
+        const failed = failedReplies.get(message);
+        return failed && failed.text === message.mes && failed.swipe === (message.swipe_id ?? 0);
+    },
+    async failedReplyKeys(identity) {
+        return new Set((await loadState(failureLogKey(identity))).failedReplies);
+    },
     isGenerating: () => isGenerating() || Boolean(document.querySelector('#persona-canon-dialog[open]')),
     onUpdate: () => {
         refreshView();
@@ -187,12 +208,13 @@ const automation = new CanonAutomation(controller, { ...host, settings, getKey,
     } });
 let autoTimer;
 let pendingReply;
-let failedStreamMessageId;
+let failedReply;
+const failedReplies = new WeakMap();
 
 function clearAutoTrigger() {
     clearTimeout(autoTimer);
     pendingReply = null;
-    failedStreamMessageId = undefined;
+    failedReply = undefined;
 }
 
 function scheduleAutomation() {
@@ -205,7 +227,11 @@ function scheduleAutomation() {
         if (!reply) return;
         try {
             const context = capture();
-            if (context.identity === reply.identity && sourcesAreCurrent(context.chat, [reply.source])) void automation.tick();
+            if (context.identity !== reply.identity || context.chat[reply.source.id] !== reply.message) return;
+            // SillyTavern initializes the first swipe after emitting MESSAGE_RECEIVED.
+            const source = reply.source.swipe === null && reply.message.swipe_id === 0
+                ? { ...reply.source, swipe: 0 } : reply.source;
+            if (sourcesAreCurrent(context.chat, [source])) void automation.tick();
         } catch { /* The original chat may no longer be open. */ }
     }, 1000);
 }
@@ -272,33 +298,49 @@ function refreshChatView() {
     scheduleScanBoundaries();
     refreshView();
 }
-function streamFailed() {
-    return streamingProcessor?.isStopped || streamingProcessor?.abortController?.signal.aborted;
+function rememberStreamFailure() {
+    if (!streamingProcessor?.isStopped && !streamingProcessor?.abortController?.signal.aborted) return;
+    const message = getContext().chat[streamingProcessor.messageId];
+    if (!message) return;
+    failedReply = message;
+    if (pendingReply?.message === message) pendingReply = null;
+    const key = replyGenerationKey(message);
+    const previous = failedReplies.get(message);
+    failedReplies.set(message, { key, text: message.mes, swipe: message.swipe_id ?? 0 });
+    if (!key || previous?.key === key) return;
+    try {
+        const { identity } = capture();
+        void appendFailedReply(failureLogKey(identity), key).catch(() => { /* The in-memory marker remains available. */ });
+    } catch { /* A stopped stream may outlive the selected chat. */ }
 }
 
 eventSource.makeFirst(event_types.MESSAGE_RECEIVED, (id, type) => {
     refreshChatView();
-    if (type === 'first_message' || !Number.isInteger(id) || failedStreamMessageId === id
-        || (streamingProcessor?.messageId === id && streamFailed())) return;
+    if (type === 'first_message' || !Number.isInteger(id)) return;
+    rememberStreamFailure();
     try {
         const { identity, chat } = capture();
-        if (id < 0 || id >= chat.length) return;
+        const message = chat[id];
+        if (!message || message === failedReply) return;
         const [source] = selectSources(chat, id, id, { allowEmpty: true });
         if (source?.author !== 'model') return;
-        pendingReply = { identity, source };
+        failedReplies.delete(message);
+        pendingReply = { identity, source, message };
         scheduleAutomation();
     } catch { /* The received reply has no active chat or persona. */ }
 });
 eventSource.makeFirst(event_types.GENERATION_ENDED, () => {
     // Failed streams can emit MESSAGE_RECEIVED asynchronously, after the processor is cleared.
-    if (streamFailed()) {
-        failedStreamMessageId = streamingProcessor.messageId;
-        if (pendingReply?.source.id === failedStreamMessageId) pendingReply = null;
-    }
+    rememberStreamFailure();
     refreshChatView();
     scheduleAutomation();
 });
-if (event_types.GENERATION_STOPPED) eventSource.on(event_types.GENERATION_STOPPED, clearAutoTrigger);
+if (event_types.GROUP_WRAPPER_FINISHED) eventSource.on(event_types.GROUP_WRAPPER_FINISHED, scheduleAutomation);
+if (event_types.GENERATION_STOPPED) eventSource.on(event_types.GENERATION_STOPPED, () => {
+    pendingReply = null;
+    clearTimeout(autoTimer);
+    rememberStreamFailure();
+});
 if (event_types.GENERATION_STARTED) eventSource.on(event_types.GENERATION_STARTED, (_type, _options, dryRun) => {
     if (!dryRun) {
         clearAutoTrigger();
@@ -338,8 +380,8 @@ jQuery(register);
 
 onJournalChange(key => {
     try {
-        const [account, identity] = JSON.parse(key);
-        if (account !== getCurrentUserHandle() || typeof identity !== 'string') return;
+        const [account, identity, recordType] = JSON.parse(key);
+        if (recordType || account !== getCurrentUserHandle() || typeof identity !== 'string') return;
         controller.invalidateState(identity);
         if (capture().identity !== identity) return;
         scheduleScanBoundaries();

@@ -159,6 +159,12 @@ export function messageAnchor(message) {
     return message?.swipe_info?.[0]?.send_date ?? message?.send_date ?? null;
 }
 
+export function replyGenerationKey(message) {
+    const anchor = messageAnchor(message);
+    if (anchor == null || message?.gen_started == null) return null;
+    return JSON.stringify([anchor, message.gen_started, message.swipe_id ?? 0]);
+}
+
 export function sceneSourcesAreCurrent(chat, { start, end, includeHidden, sources, sourceAnchors }) {
     if (end >= chat.length) return false;
     return canRestore(selectSources(chat, start, end, { includeHidden, allowEmpty: true }), sources)
@@ -233,7 +239,9 @@ export function rangeCoverage(chat, sources, runs) {
         for (const old of run.sources) {
             const anchor = run.sourceAnchors?.[old.id] ?? null;
             const version = sourceVersion(old);
+            // Legacy runs lack a stable ID. A match at a different index could be a new identical message.
             let id = anchor === null ? versions.get(version) : anchoredVersions.get(JSON.stringify([anchor, version]));
+            if (anchor === null && id != null && id !== old.id) id = undefined;
             if (id === null || (id !== undefined && anchor === null && legacyVersions.get(version) === null)) {
                 // Identical messages without distinct timestamps can only be credited at their original positions.
                 if (originalSceneMatches === undefined) {

@@ -1,4 +1,4 @@
-import { canRestore, rangeCoverage, selectSources, unprocessedRanges } from './core.mjs';
+import { canRestore, rangeCoverage, replyGenerationKey, selectSources, unprocessedRanges } from './core.mjs';
 import { AnalysisSourcesChanged } from './controller.mjs';
 
 export class CanonAutomation {
@@ -29,9 +29,14 @@ export class CanonAutomation {
             context = this.host.capture();
             if (!context.chat.length) return;
             const state = await this.controller.state(context);
+            const failedReplyKeys = await this.host.failedReplyKeys?.(context.identity);
             const sources = selectSources(context.chat, 0, context.chat.length - 1, { allowEmpty: true });
-            const covered = new Set(rangeCoverage(context.chat, sources, state.runs).ids);
-            const gaps = unprocessedRanges(sources, covered);
+            const unavailable = new Set(rangeCoverage(context.chat, sources, state.runs).ids);
+            for (const { id } of sources) {
+                const message = context.chat[id];
+                if (this.host.isFailedReply?.(message) || failedReplyKeys?.has(replyGenerationKey(message))) unavailable.add(id);
+            }
+            const gaps = unprocessedRanges(sources, unavailable);
             if (!gaps.length) return;
             let batch;
             let largestGap = 0;
@@ -48,11 +53,16 @@ export class CanonAutomation {
             const current = this.host.capture();
             const start = batch[0].id, end = batch.at(-1).id;
             if (end >= current.chat.length || !canRestore(batch, selectSources(current.chat, start, end, { allowEmpty: true }))) return;
-            this.status = 'Анализ сцены…';
-            this.activity = { start, end, stage: this.status };
-            this.host.onUpdate?.();
-            this.notify({ type: 'started', start, end });
-            ({ run } = await this.controller.analyze({ start, end, includeHidden: false, config, key: this.host.getKey() }));
+            ({ run } = await this.controller.analyze({
+                start, end, includeHidden: false, config, key: this.host.getKey(),
+                onAutomaticRange: (start, end) => {
+                    if (this.host.isChatGenerating?.()) throw new AnalysisSourcesChanged();
+                    this.status = 'Анализ сцены…';
+                    this.activity = { start, end, stage: this.status };
+                    this.host.onUpdate?.();
+                    this.notify({ type: 'started', start, end });
+                },
+            }));
             if (!run) { this.notify({ type: 'skipped' }); return; }
             if (config.autoSave) {
                 this.activity.stage = 'Сохранение записей…'; this.host.onUpdate?.();

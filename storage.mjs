@@ -69,3 +69,7 @@ export function saveState(identity, state) {
 export function appendRun(identity, run) {
     return updateState(identity, current => ({ ...current, runs: [...current.runs, run] }));
 }
+
+export function appendFailedReply(identity, key) {
+    return updateState(identity, current => ({ ...current, failedReplies: [...new Set([...(current.failedReplies ?? []), key])] }));
+}

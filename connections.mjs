@@ -4,6 +4,10 @@ export function assertCompletionAllowed(data) {
         const error = new Error('Провайдер сообщил об отказе или фильтрации ответа. Сцена не отмечена обработанной.');
         error.code = 'PERSONA_REFUSAL'; throw error;
     }
+    if (choice?.finish_reason === 'length' || data?.stop_reason === 'max_tokens') {
+        const error = new Error('Ответ обрезан. Увеличьте лимит ответа или уменьшите диапазон.');
+        error.code = 'PERSONA_TRUNCATED'; throw error;
+    }
 }
 
 export function apiBase(value) {
@@ -64,15 +68,14 @@ export async function requestAnalysis(host, config, key, prompt, controller) {
             let data;
             try { data = await response.json(); } catch { throw new Error('Отдельный API вернул невалидный JSON ответа.'); }
             assertCompletionAllowed(data);
-            if (data?.choices?.[0]?.finish_reason === 'length') throw new Error('Ответ обрезан. Увеличьте лимит ответа или уменьшите диапазон.');
             result = data?.choices?.[0]?.message?.content;
         } else if (config.mode === 'profile') {
             if (!host.profiles().some(item => item.id === config.profileId)) throw new Error('Выбранный профиль недоступен. Обновите список профилей.');
             try { result = await host.profileRequest(config.profileId, prompt, config.maxTokens, signal); }
-            catch (error) { signal.throwIfAborted(); if (error?.code === 'PERSONA_REFUSAL') throw error; throw new Error('Ошибка выбранного профиля. Проверьте его подключение и модель.'); }
+            catch (error) { signal.throwIfAborted(); if (['PERSONA_REFUSAL', 'PERSONA_TRUNCATED'].includes(error?.code)) throw error; throw new Error('Ошибка выбранного профиля. Проверьте его подключение и модель.'); }
         } else {
             try { result = await host.currentRequest(prompt, config.maxTokens, signal); }
-            catch (error) { signal.throwIfAborted(); if (error?.code === 'PERSONA_REFUSAL') throw error; throw new Error('Ошибка текущего подключения. Проверьте соединение SillyTavern.'); }
+            catch (error) { signal.throwIfAborted(); if (['PERSONA_REFUSAL', 'PERSONA_TRUNCATED'].includes(error?.code)) throw error; throw new Error('Ошибка текущего подключения. Проверьте соединение SillyTavern.'); }
         }
         signal.throwIfAborted();
         const text = typeof result === 'string' ? result : result?.content;

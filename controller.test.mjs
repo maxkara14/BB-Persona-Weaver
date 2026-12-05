@@ -860,6 +860,29 @@ test('automation skips a short old gap and scans the eligible tail in both trigg
     }
 });
 
+test('automatic analysis fits the oldest eligible messages into the actual prompt budget', async () => {
+    const f = fixture();
+    f.context.chat = Array.from({ length: 8 }, (_, id) => ({ mes: `Сообщение ${id}`, send_date: id }));
+    f.answer = { status: 'no_changes', reason: 'Nothing new', suggestions: [] };
+    f.host.contextLimit = () => config.maxTokens + 300;
+    f.host.countTokens = async serializedPrompt => 100 + 50 * JSON.parse(JSON.parse(serializedPrompt)[1].content).scene.length;
+    await assert.rejects(() => f.analyze({ end: 7 }), /бюджет/, 'Manual analysis preserves the selected range');
+    assert.equal(f.calls, 0);
+
+    const notices = [];
+    const auto = new CanonAutomation(f.controller, { ...f.host, isGenerating: () => false, getKey: () => '',
+        settings: () => ({ ...config, autoEnabled: true, autoTrigger: 'messages', autoMessages: 2 }),
+        notify: event => notices.push(event) });
+    await auto.tick();
+    assert.equal(auto.blocked, false);
+    assert.equal(f.calls, 1);
+    assert.deepEqual(notices[0], { type: 'started', start: 0, end: 3 });
+    assert.deepEqual((await f.controller.inspect(0, 7, false)).ids, [0, 1, 2, 3]);
+    await auto.tick();
+    assert.equal(f.calls, 2);
+    assert.deepEqual((await f.controller.inspect(0, 7, false)).ids, [0, 1, 2, 3, 4, 5, 6, 7]);
+});
+
 test('deleting the tail during an automatic request discards its reply and allows the replacement to be scanned', async () => {
     const f = fixture();
     f.context.chat.push({ mes: 'Неудачный ответ', swipe_id: 0 });
