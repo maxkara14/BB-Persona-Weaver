@@ -2,7 +2,7 @@ import { canRestore, rangeCoverage, replyGenerationKey, selectSources, unprocess
 import { AnalysisSourcesChanged } from './controller.mjs';
 
 export class CanonAutomation {
-    constructor(controller, host) { this.controller = controller; this.host = host; this.running = false; this.blocked = false; this.status = 'Выключено'; this.activity = null; }
+    constructor(controller, host) { this.controller = controller; this.host = host; this.running = false; this.blocked = false; this.status = 'Ожидание ответа'; this.activity = null; }
     resume() { this.blocked = false; }
     notify(event) {
         // Notifications must never change the outcome of analysis or saving.
@@ -20,49 +20,83 @@ export class CanonAutomation {
                 uncertain: uncertain.size };
         } catch { return { found: run.suggestions.length, saved, unverified: true }; }
     }
-    async tick() {
+    async nextBatch(context, state, config) {
+        if (!context.chat.length) return { largestGap: 0 };
+        const failedReplyKeys = await this.host.failedReplyKeys?.(context.identity);
+        const sources = selectSources(context.chat, 0, context.chat.length - 1, { allowEmpty: true });
+        const unavailable = new Set(rangeCoverage(context.chat, sources, state.runs).ids);
+        const eligible = sources.filter(({ id }) => {
+            const message = context.chat[id];
+            const failed = this.host.isFailedReply?.(message) || failedReplyKeys?.has(replyGenerationKey(message));
+            if (failed) unavailable.add(id);
+            return !failed;
+        });
+        if (config.autoBuffer > 0) {
+            for (const { id } of eligible.slice(-config.autoBuffer)) unavailable.add(id);
+        }
+        let largestGap = 0;
+        for (const gap of unprocessedRanges(sources, unavailable)) {
+            largestGap = Math.max(largestGap, gap.length);
+            const reached = config.autoTrigger === 'tokens'
+                ? await this.host.countTokens(gap.map(item => item.text).join('\n')) >= config.autoTokens
+                : gap.length >= config.autoMessages;
+            if (reached) return { batch: gap, largestGap };
+        }
+        return { largestGap };
+    }
+
+    batchIsCurrent(context, batch) {
+        const current = this.controller.assertContext(context);
+        const start = batch[0].id, end = batch.at(-1).id;
+        return end < current.chat.length && canRestore(batch, selectSources(current.chat, start, end, { allowEmpty: true }));
+    }
+
+    async preview(context, state) {
         const config = this.host.settings();
-        if (!config.autoEnabled || this.running || this.controller.busy || this.host.isGenerating() || this.blocked) return;
+        if (!config.autoEnabled) return { status: 'Автоанализ выключен.' };
+        if (this.blocked) return { status: this.status };
+        if (this.running || this.controller.busy) return { status: 'Диапазон обновится после текущей операции.' };
+        const { batch, largestGap } = await this.nextBatch(context, state, config);
+        if (!batch) return { status: largestGap ? `Ожидание порога · ${largestGap} сообщ.` : 'Пока нет сообщений для автоанализа.' };
+        const checkSources = () => {
+            if (!this.batchIsCurrent(context, batch)) throw new AnalysisSourcesChanged();
+        };
+        checkSources();
+        const { length, inputTokens, budget } = await this.controller.prepareAnalysis(context, batch, config, { fit: true, checkSources });
+        if (inputTokens > budget) return { status: 'Сообщения и ответ не помещаются в бюджет контекста.' };
+        return { sources: batch.slice(0, length) };
+    }
+
+    async tick(renewLease) {
+        const config = this.host.settings();
+        if (!config.autoEnabled || this.blocked) return;
+        if (this.running || this.controller.busy || this.host.isGenerating()) return false;
         this.running = true;
         let context, run, saved = 0;
         try {
             context = this.host.capture();
             if (!context.chat.length) return;
             const state = await this.controller.state(context);
-            const failedReplyKeys = await this.host.failedReplyKeys?.(context.identity);
-            const sources = selectSources(context.chat, 0, context.chat.length - 1, { allowEmpty: true });
-            const unavailable = new Set(rangeCoverage(context.chat, sources, state.runs).ids);
-            for (const { id } of sources) {
-                const message = context.chat[id];
-                if (this.host.isFailedReply?.(message) || failedReplyKeys?.has(replyGenerationKey(message))) unavailable.add(id);
-            }
-            const gaps = unprocessedRanges(sources, unavailable);
-            if (!gaps.length) return;
-            let batch;
-            let largestGap = 0;
-            for (const gap of gaps) {
-                largestGap = Math.max(largestGap, gap.length);
-                const reached = config.autoTrigger === 'tokens'
-                    ? await this.host.countTokens(gap.map(item => item.text).join('\n')) >= config.autoTokens
-                    : gap.length >= config.autoMessages;
-                if (reached) { batch = gap; break; }
-            }
+            const { batch, largestGap } = await this.nextBatch(context, state, config);
+            if (this.host.capture().identity !== context.identity) return;
             this.controller.assertContext(context);
-            if (this.host.isGenerating()) return;
+            if (this.host.isGenerating() || this.controller.busy) return false;
             if (!batch) { this.status = `Ожидание порога · ${largestGap} сообщ.`; return; }
-            const current = this.host.capture();
             const start = batch[0].id, end = batch.at(-1).id;
-            if (end >= current.chat.length || !canRestore(batch, selectSources(current.chat, start, end, { allowEmpty: true }))) return;
-            ({ run } = await this.controller.analyze({
+            if (!this.batchIsCurrent(context, batch)) return;
+            const result = await this.controller.analyze({
                 start, end, includeHidden: false, config, key: this.host.getKey(),
-                onAutomaticRange: (start, end) => {
-                    if (this.host.isChatGenerating?.()) throw new AnalysisSourcesChanged();
+                onAutomaticRange: async (start, end) => {
+                    if (renewLease && !await renewLease()) return false;
+                    if (this.host.isChatGenerating?.()) return false;
                     this.status = 'Анализ сцены…';
                     this.activity = { start, end, stage: this.status };
                     this.host.onUpdate?.();
                     this.notify({ type: 'started', start, end });
                 },
-            }));
+            });
+            if (result.deferred) return false;
+            ({ run } = result);
             if (!run) { this.notify({ type: 'skipped' }); return; }
             if (config.autoSave) {
                 this.activity.stage = 'Сохранение записей…'; this.host.onUpdate?.();

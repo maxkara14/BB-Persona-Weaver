@@ -1,4 +1,8 @@
+import { createId } from './ids.mjs';
+
 const DB_NAME = 'persona-canon-v1';
+// Plain HTTP can lack Web Locks. Cover the maximum 10-minute model timeout with room for preparation.
+const LOCK_LEASE_MS = 15 * 60 * 1000;
 let database;
 const changes = typeof window !== 'undefined' && typeof BroadcastChannel === 'function' ? new BroadcastChannel(DB_NAME) : null;
 
@@ -37,21 +41,25 @@ async function updateState(identity, update) {
         const records = transaction.objectStore('contexts');
         const request = records.get(identity);
         let failure;
+        let changed = false;
         request.onsuccess = () => {
             try {
                 const current = request.result ?? emptyState();
-                const next = { ...update(current), revision: (current.revision ?? 0) + 1 };
+                const updated = update(current);
+                if (updated === null) return;
+                const next = { ...updated, revision: (current.revision ?? 0) + 1 };
                 // Check the merged journal before committing anything.
                 if (JSON.stringify(next).length > 10000000) throw new Error('Журнал превысил 10 млн символов. Сохранение остановлено; данные не удалены.');
                 records.put(next, identity);
+                changed = true;
             } catch (error) {
                 failure = error;
                 transaction.abort();
             }
         };
         transaction.oncomplete = () => {
-            resolve();
-            changes?.postMessage(identity);
+            resolve(changed);
+            if (changed) changes?.postMessage(identity);
         };
         transaction.onabort = () => reject(failure ?? new Error('Не удалось сохранить журнал. Проверьте свободное место в браузере.'));
     });
@@ -72,4 +80,21 @@ export function appendRun(identity, run) {
 
 export function appendFailedReply(identity, key) {
     return updateState(identity, current => ({ ...current, failedReplies: [...new Set([...(current.failedReplies ?? []), key])] }));
+}
+
+export async function withBrowserLock(identity, work) {
+    const locks = globalThis.navigator?.locks;
+    if (locks) return locks.request(`${DB_NAME}:${identity}`, { ifAvailable: true }, lock => lock ? work() : undefined);
+
+    const owner = createId();
+    const updateLease = renew => updateState(identity, current => {
+        const now = Date.now();
+        if (renew ? current.lease?.owner !== owner : current.lease?.expires > now) return null;
+        return { ...current, lease: { owner, expires: now + LOCK_LEASE_MS } };
+    });
+    if (!await updateLease(false)) return;
+    try { return await work(() => updateLease(true)); }
+    finally {
+        await updateState(identity, current => current.lease?.owner === owner ? { ...current, lease: null } : null);
+    }
 }

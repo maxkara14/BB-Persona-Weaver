@@ -4,6 +4,17 @@
 
 ## Русский
 
+### 0.5.0 — 6 декабря 2026
+
+- Восстановлен запуск после обычных ответов без стриминга. В групповых чатах Weaver ждёт завершения генерации всей группы. Оборванные ответы исключаются из следующих автосканирований, в том числе после перезагрузки.
+- Если Weaver занят или его окно открыто, проверка порога откладывается. Она возобновляется после завершения операции или закрытия окна. Отмена следующей генерации сохраняет проверку предыдущего успешного ответа. Смена чата или персоны сбрасывает её.
+- Добавлен буфер свежих сообщений для автоматических порогов по сообщениям и токенам. По умолчанию буфер равен 0. При превышении бюджета контекста Weaver берёт начало необработанного участка, которое помещается в запрос.
+- Вкладки одного браузера, открытые по одному адресу, координируют автоанализ до запроса к модели. Если Web Locks недоступны, используется IndexedDB.
+- Добавлено превью ручного и текущего автоматического диапазонов с номерами, выдержками и переходом к первой и последней репликам.
+- Превью отличает готовый диапазон от запуска в очереди. При обновлении вкладки Weaver восстанавливает только ожидающую проверку того же чата и неизменившегося ответа.
+- Профили подключения проверяют признаки обрыва, фильтрации и отказа до разбора результата. Старый журнал без отметок времени больше не переносит покрытие на совпадающий текст в другой позиции.
+- Создание и изменение лорбуков работает через штатный SillyTavern. Weaver координирует запись между своими вкладками и проверяет актуальность книги перед сохранением. Незавершённую операцию можно проверить и повторить из истории.
+
 ### Стабильная граница анализа — 29 ноября 2026 (без изменения версии)
 
 - При появлении новой реплики пунктир «Проверено до этого сообщения» остаётся после последней проверенной реплики. Граница перемещается после успешного скана нового сообщения.
@@ -84,6 +95,17 @@
 - Защита от применения устаревших результатов после смены чата или изменения исходных сообщений.
 
 ## English
+
+### 0.5.0 — December 6, 2026
+
+- Restored automatic analysis after non-streaming replies. In group chats, Weaver waits for group generation to finish. Interrupted replies are excluded from later automatic scans, including after reload.
+- Threshold checks wait while Weaver is busy or its window is open. They resume when the operation finishes or the window closes. Stopping the next generation preserves the check for the previous successful reply. Switching chats or personas clears it.
+- Added a recent-message buffer for both message and token thresholds. It defaults to 0. If an unprocessed range exceeds the context budget, Weaver takes the initial portion that fits.
+- Tabs in the same browser and on the same origin coordinate automatic analysis before sending a model request. IndexedDB is used when Web Locks are unavailable.
+- Added a preview of the manual and current automatic scan ranges with message numbers, excerpts, and links to the first and last replies.
+- The preview distinguishes a ready range from a queued run. Reloading a tab restores only a check already queued for the same chat and unchanged reply.
+- Connection profiles check for truncation, filtering, and refusal before parsing results. Older journals without timestamps no longer transfer coverage to matching text at a different position.
+- Lorebook creation and editing work with stock SillyTavern. Weaver coordinates writes across its tabs and checks the latest book before saving. Unfinished operations can be reviewed and retried from History.
 
 ### Stable analysis boundary — November 29, 2026 (no version change)
 

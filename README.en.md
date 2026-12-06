@@ -4,7 +4,7 @@
 
 **Let your persona unfold through play. Keep the details worth remembering.**
 
-SillyTavern · v0.4.0
+SillyTavern · v0.5.0
 
 [Русский](README.md) · **English** · [Quick start](#-quick-start) · [Automation](#-automatic-entries) · [Changelog](CHANGELOG.md#english)
 
@@ -68,7 +68,7 @@ Unless automatic saving is enabled, analysis alone does not change the lorebook.
 
 Open **⚙ → «Лорбук персоны» → «Создать лорбук»**, enter a name and click **«Создать и привязать»** (Create and bind).
 
-Creating or editing a book through Weaver requires server-side lorebook revision checks. If the book changes while you save, open History and review the unfinished operation. Weaver can apply it to the latest version if the target entry and sources are still current.
+Weaver creates and edits books through stock SillyTavern. Tabs in the same browser coordinate writes to each book. Weaver reloads the book before saving and stops if it has changed. You can review and retry the unfinished operation in History while its target entry and sources are still current.
 
 Existing names are rejected instead of overwritten. A context change before binding prevents attaching the book to another persona. The previously bound book is not deleted.
 
@@ -141,6 +141,12 @@ Under **⚙ → «Автосоздание записей»**:
 3. Optionally enable saving validated suggestions automatically.
 
 Automation runs **after replies, while the Weaver window is closed**. Without automatic saving, suggestions wait in the queue. Conflicts and details based on model-authored messages always require manual review.
+
+If the window is open, a reply is being generated, or Weaver is handling a manual operation, it rechecks the threshold when the current chat becomes idle. Switching chats or personas clears the deferred check. When two tabs have the same chat open at the same address, only one tab runs automatic analysis at a time.
+
+The recent-message buffer leaves a configurable number of eligible messages for later replies. It defaults to 0. With a threshold of 10 and a buffer of 2, the first analysis starts at 12 eligible messages and leaves the newest two for a later run. The buffer also applies to the token threshold.
+
+Open **Scene → «Превью сканирования»** (Scan preview) for the first and last message numbers and excerpts for the manual range and current automatic scan range. The automatic preview uses existing chat messages and applies the threshold, buffer, and context budget.
 
 If a pending range exceeds the context budget, automation takes the initial portion that fits. The remaining messages count toward subsequent runs.
 

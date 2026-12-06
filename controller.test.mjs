@@ -860,6 +860,33 @@ test('automation skips a short old gap and scans the eligible tail in both trigg
     }
 });
 
+test('the automatic buffer excludes only eligible recent messages from both threshold modes', async () => {
+    for (const autoTrigger of ['messages', 'tokens']) {
+        const f = fixture();
+        f.context.chat = [
+            { mes: 'First eligible message', send_date: 0 },
+            { mes: 'Second eligible message', send_date: 1 },
+            { mes: 'Third eligible message', send_date: 2 },
+            { mes: 'Hidden message', send_date: 3, is_system: true },
+            { mes: 'Failed stream', send_date: 4 },
+        ];
+        f.answer = { status: 'no_changes', reason: 'Nothing new', suggestions: [] };
+        const auto = new CanonAutomation(f.controller, { ...f.host, isGenerating: () => false, getKey: () => '',
+            isFailedReply: message => message.send_date === 4,
+            countTokens: async text => text.split('\n').length * 100,
+            settings: () => ({ ...config, autoEnabled: true, autoTrigger, autoMessages: 2, autoTokens: 200, autoBuffer: 2 }),
+        });
+        await auto.tick();
+        assert.equal(f.calls, 0);
+        f.context.chat.push({ mes: 'Fourth eligible message', send_date: 5 });
+        await auto.tick();
+        assert.equal(f.calls, 1);
+        const state = await f.controller.state(f.context);
+        assert.deepEqual(state.runs[0].sources.map(source => source.id), [0, 1]);
+        assert.equal((await f.analyze({ start: 5, end: 5 })).run.start, 5, 'The buffer applies only to automation');
+    }
+});
+
 test('automatic analysis fits the oldest eligible messages into the actual prompt budget', async () => {
     const f = fixture();
     f.context.chat = Array.from({ length: 8 }, (_, id) => ({ mes: `Сообщение ${id}`, send_date: id }));
@@ -873,6 +900,11 @@ test('automatic analysis fits the oldest eligible messages into the actual promp
     const auto = new CanonAutomation(f.controller, { ...f.host, isGenerating: () => false, getKey: () => '',
         settings: () => ({ ...config, autoEnabled: true, autoTrigger: 'messages', autoMessages: 2 }),
         notify: event => notices.push(event) });
+    const preview = await auto.preview(f.context, await f.controller.state(f.context));
+    assert.deepEqual(preview.sources.map(source => source.id), [0, 1, 2, 3]);
+    assert.equal(f.calls, 0, 'Preview must not generate a completion');
+    assert.equal(f.writes, 0);
+    assert.equal(f.states.size, 0, 'Preview must not write a journal record');
     await auto.tick();
     assert.equal(auto.blocked, false);
     assert.equal(f.calls, 1);

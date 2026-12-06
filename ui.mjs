@@ -36,7 +36,7 @@ const coverageNames = { new: 'Не анализировался', done: 'Про�
 export function createInterface(controller, host, subscribe) {
     let dialog, body, status, cancelControl, settingsControl, activityRow, activityText, working = false, cancellableWork = false, draftTimer, selectedRun, selectedSuggestion;
     let tab = 'suggestions', labelFilter = 'all', from = 0, to = null, hidden = false, identity;
-    let screen = 'analysis', advancedOpen = false, bookOpen = false;
+    let screen = 'analysis', advancedOpen = false, bookOpen = false, previewOpen = false;
     let newBookName = '', createOpen = false;
     let entrySettingsOpen = false;
     let flushPromise = Promise.resolve();
@@ -98,6 +98,7 @@ export function createInterface(controller, host, subscribe) {
     async function close() {
         try { await flush(); } catch (error) { say(error.message, true); return; }
         dialog?.close(); dialog?.remove(); dialog = null;
+        host.onClose?.();
     }
 
     function showSettings(openBook = false) {
@@ -229,6 +230,9 @@ export function createInterface(controller, host, subscribe) {
             const value = input(config[key], 'number'); value.min = key === 'autoMessages' ? 1 : 100;
             value.onchange = () => host.saveSettings({ [key]: value.value }); auto.append(field(title, value));
         }
+        const buffer = input(config.autoBuffer, 'number'); buffer.min = 0; buffer.max = 50;
+        buffer.onchange = () => { host.saveSettings({ autoBuffer: buffer.value }); buffer.value = host.settings().autoBuffer; };
+        auto.append(field('Свежих сообщений оставлять в буфере', buffer));
         const save = input('', 'checkbox'); save.checked = Boolean(config.autoSave); save.onchange = () => host.saveSettings({ autoSave: save.checked });
         const saveLabel = el('label', undefined, 'pc-check'); saveLabel.append(save, el('span', 'Автоматически сохранять проверенные находки')); auto.append(saveLabel);
         auto.append(el('p', 'Настройки общие для всех чатов. Анализ запускается после ответов, когда окно закрыто. Без автосохранения находки ждут проверки. Противоречия и детали, добавленные моделью, всегда остаются на ручную проверку.', 'pc-muted'), el('p', host.automationStatus?.() || 'Выключено', 'pc-muted'), button('Сбросить ошибку автоматизации', () => { host.saveSettings({}); say('Автоматизация продолжится после следующего ответа.'); }));
@@ -271,6 +275,62 @@ export function createInterface(controller, host, subscribe) {
                 ? `Корректных находок: ${result.run.suggestions.length}. Не прошли проверку источников: ${result.run.validationIssues.length}. Подробности ниже; сцена не отмечена обработанной.`
                 : result.run.suggestions.length ? `Найдено предложений: ${result.run.suggestions.length}. Проверьте перед сохранением.` : 'Новых устойчивых деталей нет. Сцена отмечена проанализированной.', Boolean(result.run.validationIssues?.length));
         }
+    }
+
+    function showRangeEdges(target, sources) {
+        const edges = sources.length === 1
+            ? [['Сообщение', sources[0]]]
+            : [['Начало', sources[0]], ['Конец', sources.at(-1)]];
+        const rows = el('div', undefined, 'pc-preview-edges');
+        for (const [label, source] of edges) {
+            const edge = el('div', undefined, 'pc-preview-edge');
+            const jump = button(`${label} · №${source.id}`, () => {
+                try { host.revealMessage(source.id); void close(); }
+                catch (error) { say(error.message, true); }
+            });
+            jump.classList.add('pc-text-button');
+            jump.title = 'Перейти к сообщению в чате';
+            const text = source.text.trim().replace(/\s+/gu, ' ');
+            const excerpt = text.length > 120 ? `${text.slice(0, 120).trimEnd()}…` : text;
+            edge.append(jump, el('p', excerpt));
+            rows.append(edge);
+        }
+        target.replaceChildren(rows);
+    }
+
+    function rangePreview(context, state, sources) {
+        const details = el('details', undefined, 'pc-range-preview');
+        details.open = previewOpen;
+        const manual = el('div');
+        if (sources.length) showRangeEdges(manual, sources);
+        else manual.append(el('p', 'Выберите диапазон с доступными сообщениями.', 'pc-muted'));
+        const automatic = el('div');
+        automatic.setAttribute('aria-live', 'polite');
+        details.append(el('summary', 'Превью сканирования'),
+            el('h3', 'Ручной диапазон'), manual, el('h3', 'Текущий диапазон автоанализа'), automatic);
+        let requested = false;
+        async function updateAutomatic() {
+            if (requested) return;
+            requested = true;
+            automatic.append(el('p', 'Расчёт диапазона…', 'pc-muted'));
+            try {
+                const preview = await host.previewAutomaticRange(context, state);
+                if (!details.isConnected) return;
+                if (preview.sources) {
+                    showRangeEdges(automatic, preview.sources);
+                    automatic.prepend(el('p', preview.status, 'pc-muted'));
+                } else automatic.replaceChildren(el('p', preview.status, 'pc-muted'));
+            } catch (error) {
+                if (details.isConnected) automatic.replaceChildren(el('p', error.message, 'pc-muted'));
+            }
+        }
+        details.ontoggle = () => {
+            if (!details.isConnected) return;
+            previewOpen = details.open;
+            if (previewOpen) void updateAutomatic();
+        };
+        if (previewOpen) void updateAutomatic();
+        return details;
     }
 
     async function render() {
@@ -325,10 +385,10 @@ export function createInterface(controller, host, subscribe) {
             const include = input('', 'checkbox'); include.checked = hidden; include.onchange = () => { hidden = include.checked; void render(); };
             const includeLabel = el('label', undefined, 'pc-check'); includeLabel.append(include, el('span', 'Скрытые сообщения'));
             scene.append(toolbar);
-            let coverage;
+            let coverage, sources = [];
             let currentScene = false;
             try {
-                const sources = selectSources(context.chat, from, to, { includeHidden: hidden });
+                sources = selectSources(context.chat, from, to, { includeHidden: hidden });
                 coverage = rangeCoverage(context.chat, sources, state.runs);
                 currentScene = hasCurrentScene(context.chat, sources, state.runs);
             }
@@ -350,7 +410,7 @@ export function createInterface(controller, host, subscribe) {
             if (coverage?.covered) {
                 const repeat = button('Повторить', () => void act(() => analyze(true), null, true)); repeat.classList.add('pc-text-button'); coverageBar.append(repeat);
             }
-            scene.append(coverageBar); body.append(scene);
+            scene.append(coverageBar, rangePreview(context, state, sources)); body.append(scene);
             const tabs = el('div', undefined, 'pc-tabs'); tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', 'Разделы Persona Weaver');
             for (const [id, title] of [['suggestions', 'Находки'], ['entries', 'Записи'], ['runs', 'Сцены'], ['history', 'История']]) {
                 const control = button(title, () => { tab = id; void render(); });

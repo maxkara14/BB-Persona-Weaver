@@ -67,6 +67,11 @@
 #persona-canon-dialog .pc-range-row .pc-primary { align-self: end; height: 36px; }
 #persona-canon-dialog .pc-range-divider { display: grid; align-items: center; height: 36px; color: var(--pc-muted); }
 #persona-canon-dialog .pc-scene-options { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 10px; color: var(--pc-muted); font-size: 11px; }
+#persona-canon-dialog .pc-range-preview { margin-top: 8px; border-top: 1px solid var(--pc-line); padding-top: 8px; }
+#persona-canon-dialog .pc-range-preview h3 { margin: 10px 0 4px; font-size: 12px; }
+#persona-canon-dialog .pc-preview-edges { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 6px 12px; }
+#persona-canon-dialog .pc-preview-edge { border-inline-start: 1px solid var(--pc-line); padding-inline-start: 8px; min-width: 0; }
+#persona-canon-dialog .pc-range-preview p { margin: 2px 0 0; font-size: 11px; overflow-wrap: anywhere; }
 #persona-canon-dialog .pc-check { display: flex; gap: 7px; align-items: center; margin: 0; }
 #persona-canon-dialog .pc-check input { appearance: auto; width: 14px; height: 14px; margin: 0; flex: 0 0 auto; accent-color: var(--pc-accent); }
 #persona-canon-dialog .pc-coverage { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 11px; font-size: 11px; }

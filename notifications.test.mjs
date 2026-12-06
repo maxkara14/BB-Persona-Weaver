@@ -11,9 +11,9 @@ function fixture() {
         sources: [{ id: 0, text: 'A fact', name: '', author: 'user', swipe: null, hidden: false }],
         suggestions: [{ id: 'a', status: 'pending' }, { id: 'b', status: 'pending', conflict: true }, { id: 'c', status: 'pending', modelAuthored: true }] };
     const state = { runs: [], history: [] };
-    const controller = { busy: false, state: async () => state, assertContext() {},
+    const controller = { busy: false, state: async () => state, assertContext: () => context,
         analyze: async ({ start, end, onAutomaticRange }) => {
-            onAutomaticRange(start, end);
+            await onAutomaticRange(start, end);
             state.runs.push(run);
             return { run };
         },

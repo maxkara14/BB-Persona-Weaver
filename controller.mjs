@@ -63,7 +63,13 @@ export class CanonController {
     async exclusive(work) {
         if (this.busy) throw new Error('Дождитесь завершения текущей операции.');
         this.busy = true;
-        try { return await work(); } finally { this.busy = false; this.abort = null; if (this.activity) this.report(null); }
+        try { return await work(); }
+        finally {
+            this.busy = false;
+            this.abort = null;
+            if (this.activity) this.report(null);
+            this.host.onIdle?.();
+        }
     }
 
     async inspect(start, end, includeHidden) {
@@ -144,6 +150,38 @@ export class CanonController {
         });
     }
 
+    async prepareAnalysis(context, sources, config, { fit = false, signal, checkSources } = {}) {
+        const book = context.book ? await this.host.readBook(context.book) : { entries: {} };
+        this.assertContext(context);
+        signal?.throwIfAborted();
+        const entries = managedEntries(book, context.persona);
+        sectionEntries(entries);
+        const budget = this.host.contextLimit() - config.maxTokens;
+        const estimate = async length => {
+            const prompt = analysisPrompt(context, sources.slice(0, length), entries, config.prompt, { saveEvents: config.saveEvents === true });
+            const inputTokens = await this.host.countTokens(JSON.stringify(prompt));
+            signal?.throwIfAborted();
+            return { prompt, inputTokens, length };
+        };
+        let request = await estimate(sources.length);
+        checkSources?.();
+        if (fit && request.inputTokens > budget) {
+            let low = 1, high = sources.length - 1;
+            while (low <= high) {
+                const length = Math.floor((low + high) / 2);
+                const candidate = await estimate(length);
+                if (candidate.inputTokens <= budget) {
+                    request = candidate;
+                    low = length + 1;
+                } else {
+                    high = length - 1;
+                }
+            }
+            checkSources?.();
+        }
+        return { ...request, entries, budget };
+    }
+
     async analyze({ start, end, includeHidden, force, config, key, onAutomaticRange }) {
         return this.exclusive(async () => {
             const context = this.host.capture();
@@ -162,46 +200,24 @@ export class CanonController {
                     throw new AnalysisSourcesChanged();
                 }
             };
-            const book = context.book ? await this.host.readBook(context.book) : { entries: {} };
-            this.assertContext(context); abort.signal.throwIfAborted();
-            const entries = managedEntries(book, context.persona);
-            sectionEntries(entries);
-            const budget = this.host.contextLimit() - config.maxTokens;
-            const estimate = async scene => {
-                const prompt = analysisPrompt(context, scene, entries, config.prompt, { saveEvents: config.saveEvents === true });
-                const tokens = await this.host.countTokens(JSON.stringify(prompt));
-                abort.signal.throwIfAborted();
-                return { prompt, tokens };
-            };
-            let request = await estimate(sources);
-            assertSources();
-            if (request.tokens > budget && onAutomaticRange && sources.length > 1) {
-                let low = 1, high = sources.length - 1, fittedLength = 0;
-                while (low <= high) {
-                    const length = Math.floor((low + high) / 2);
-                    const candidate = await estimate(sources.slice(0, length));
-                    if (candidate.tokens <= budget) {
-                        request = candidate;
-                        fittedLength = length;
-                        low = length + 1;
-                    } else {
-                        high = length - 1;
-                    }
-                }
-                assertSources();
-                if (fittedLength) {
-                    sources = sources.slice(0, fittedLength);
-                    end = sources.at(-1).id;
-                    sourceAnchors = Object.fromEntries(sources.map(({ id }) => [id, sourceAnchors[id]]));
-                }
+            const { prompt, inputTokens, length, entries, budget } = await this.prepareAnalysis(context, sources, config, {
+                fit: Boolean(onAutomaticRange), signal: abort.signal, checkSources: assertSources,
+            });
+            if (length < sources.length) {
+                sources = sources.slice(0, length);
+                end = sources.at(-1).id;
+                sourceAnchors = Object.fromEntries(sources.map(({ id }) => [id, sourceAnchors[id]]));
             }
-            const { prompt, tokens: inputTokens } = request;
             this.host.onEstimate?.(inputTokens);
             if (inputTokens > budget) throw new Error('Запрос и ответ не помещаются в выбранный бюджет контекста. Уменьшите диапазон или измените бюджет.');
             const connection = safeConnection(config, this.host);
             abort.signal.throwIfAborted();
             assertSources();
-            onAutomaticRange?.(start, end);
+            if (onAutomaticRange) {
+                if (await onAutomaticRange(start, end) === false) return { deferred: true };
+                abort.signal.throwIfAborted();
+                assertSources();
+            }
             this.report({ start, end, stage: 'Ожидание ответа модели…' });
             let text;
             try {
@@ -404,8 +420,13 @@ export class CanonController {
     }
 
     async finish(context, operation) {
+        const work = () => this.finishBookWrite(context, operation);
+        return this.host.withBookWriteLock ? this.host.withBookWriteLock(operation.book, work) : work();
+    }
+
+    async finishBookWrite(context, operation) {
         if (operation.book !== context.book) throw new Error('Для этой операции нужна исходная книга.');
-        const book = await this.host.readBook(operation.book);
+        const book = await this.host.readBook(operation.book, { forWrite: true });
         this.assertContext(context);
         const current = book.entries[operation.uid] ?? null;
         // A previous request may have reached the server even if the reply was lost.
@@ -427,7 +448,7 @@ export class CanonController {
             if (operation.after === null) delete book.entries[operation.uid];
             else book.entries[operation.uid] = structuredClone(operation.after);
             this.assertContext(context);
-            await this.host.writeBook(operation.book, book);
+            await this.host.writeBook(operation.book, book, { assertCurrent: () => this.assertContext(context) });
         }
         // Finalize the ORIGINAL context even if the user switched chats during HTTP.
         const next = structuredClone(await this.state(context));
