@@ -240,6 +240,7 @@ const automation = new CanonAutomation(controller, { ...host, settings, getKey,
     } });
 let autoTimer;
 let pendingReply;
+let receivedReply;
 let failedReply;
 let checkingReply = false;
 let pendingRestored = false;
@@ -249,6 +250,7 @@ const failedReplies = new WeakMap();
 function clearAutoTrigger() {
     clearTimeout(autoTimer);
     if (pendingReply) setPendingReply(null);
+    receivedReply = undefined;
     failedReply = undefined;
     chatRevision++;
 }
@@ -305,7 +307,7 @@ function isCurrentReply(reply) {
     try {
         const context = capture();
         if (context.identity !== reply.identity || context.chat[reply.source.id] !== reply.message) return false;
-        // SillyTavern initializes the first swipe after emitting MESSAGE_RECEIVED.
+        // SillyTavern initializes the first swipe after rendering a new reply.
         const source = reply.source.swipe === null && reply.message.swipe_id === 0
             ? { ...reply.source, swipe: 0 } : reply.source;
         return sourcesAreCurrent(context.chat, [source]);
@@ -415,6 +417,7 @@ function rememberStreamFailure() {
     const message = getContext().chat[streamingProcessor.messageId];
     if (!message) return;
     failedReply = message;
+    if (receivedReply?.message === message) receivedReply = undefined;
     if (pendingReply?.message === message) setPendingReply(null);
     const key = replyGenerationKey(message);
     const previous = failedReplies.get(message);
@@ -426,6 +429,23 @@ function rememberStreamFailure() {
     } catch { /* A stopped stream may outlive the selected chat. */ }
 }
 
+function completeReceivedReply(id) {
+    const reply = receivedReply;
+    if (!reply || reply.id !== id) return;
+    receivedReply = undefined;
+    try {
+        const { identity, chat } = capture();
+        if (identity !== reply.identity || chat[id] !== reply.message || reply.message === failedReply) return;
+        const [source] = selectSources(chat, id, id, { allowEmpty: true });
+        if (source?.author !== 'model') return;
+        failedReplies.delete(reply.message);
+        if (!settings().autoEnabled) return;
+        setPendingReply({ identity, source, message: reply.message });
+        scheduleAutomation();
+        refreshView();
+    } catch { /* The received reply has no active chat or persona. */ }
+}
+
 eventSource.makeFirst(event_types.MESSAGE_RECEIVED, (id, type) => {
     refreshChatView();
     if (type === 'first_message' || !Number.isInteger(id)) return;
@@ -433,15 +453,15 @@ eventSource.makeFirst(event_types.MESSAGE_RECEIVED, (id, type) => {
     try {
         const { identity, chat } = capture();
         const message = chat[id];
-        if (!message || message === failedReply) return;
-        const [source] = selectSources(chat, id, id, { allowEmpty: true });
-        if (source?.author !== 'model') return;
-        failedReplies.delete(message);
-        if (!settings().autoEnabled) return;
-        setPendingReply({ identity, source, message });
-        scheduleAutomation();
+        if (!message || message === failedReply || message.is_user || message.is_system) return;
+        receivedReply = { identity, id, message };
+        if (!event_types.CHARACTER_MESSAGE_RENDERED) completeReceivedReply(id);
     } catch { /* The received reply has no active chat or persona. */ }
 });
+if (event_types.CHARACTER_MESSAGE_RENDERED) {
+    // Native reasoning parsing can rewrite message.mes during MESSAGE_RECEIVED.
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, completeReceivedReply);
+}
 eventSource.makeFirst(event_types.GENERATION_ENDED, () => {
     // Failed streams can emit MESSAGE_RECEIVED asynchronously, after the processor is cleared.
     rememberStreamFailure();

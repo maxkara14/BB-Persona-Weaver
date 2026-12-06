@@ -33,7 +33,7 @@ const modules = {
     '/scripts/openai.js': 'export const getChatCompletionModel=()=>"fixture-current";',
     '/scripts/textgen-settings.js': 'export const getTextGenModel=()=>"fixture-text-current";',
     '/scripts/utils.js': 'export const getStringHash=value=>Array.from(value).reduce((hash,char)=>((hash*31)+char.codePointAt(0))>>>0,0);',
-    '/scripts/extensions/shared.js': 'export class ConnectionManagerRequestService { static getSupportedProfiles(){return window.fixture.profiles} static getProfile(id){return window.fixture.profiles.find(profile=>profile.id===id);} static validateProfile(profile){return {selected:profile.api || "textgenerationwebui"};} static constructPrompt(messages,id){return id==="text"?JSON.stringify(messages):messages} static async sendRequest(id,prompt,max,options){ if(id==="text"&&typeof prompt!=="string")throw Error("bad text prompt"); window.fixture.profileCalls++; const choice={message:{content:JSON.stringify(window.fixture.answer)},...window.fixture.profileChoice}; return options.extractData ? {content:choice.message.content} : {choices:[choice]}; }}',
+    '/scripts/extensions/shared.js': 'export class ConnectionManagerRequestService { static getSupportedProfiles(){return window.fixture.profiles} static getProfile(id){return window.fixture.profiles.find(profile=>profile.id===id);} static validateProfile(profile){return {selected:profile.api || "textgenerationwebui"};} static constructPrompt(messages,id){return id==="text"?JSON.stringify(messages):messages} static async sendRequest(id,prompt,max,options){ if(id==="text"&&typeof prompt!=="string")throw Error("bad text prompt"); window.fixture.profileCalls++; window.fixture.lastProfilePrompt=prompt; const choice={message:{content:JSON.stringify(window.fixture.answer)},...window.fixture.profileChoice}; return options.extractData ? {content:choice.message.content} : {choices:[choice]}; }}',
     '/scripts/world-info.js': 'export const world_names=["Канон"]; export const worldInfoCache=new Map(); export const updateWorldInfoList=async()=>{}; export const reloadEditor=()=>{}; export function createWorldInfoEntry(name,data){const uid=Math.max(-1,...Object.keys(data.entries).map(Number))+1; return data.entries[uid]={uid,key:[],keysecondary:[],content:"",comment:"",constant:false,disable:false,order:100,position:0,probability:100};}',
 };
 const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><style>
@@ -41,7 +41,7 @@ body{margin:0;background:#181a1d;color:#eeeae2;font:16px/1.5 "Segoe UI",sans-ser
 </style><link rel="stylesheet" href="/scripts/extensions/third-party/BB-Persona-Weaver/style.css"></head><body><div id="extensions_settings2"></div><div id="extensionsMenu"></div><button id="extensionsMenuButton">Меню</button><div id="chat"><div class="mes" mesid="0">Мать научила меня зашивать раны.</div></div><script>
 const listeners=new Map();
 window.fixture={calls:0,profileCalls:0,answer:${JSON.stringify(answer)},profiles:[{id:'text',name:'Текстовый профиль',model:'fixture-text'}],
-types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',GENERATION_STARTED:'generation_started',GENERATION_ENDED:'generation_ended',GROUP_WRAPPER_FINISHED:'group_wrapper_finished',MESSAGE_SWIPED:'message_swiped',MESSAGE_DELETED:'message_deleted',MORE_MESSAGES_LOADED:'more_messages_loaded'},
+types:{CHAT_CHANGED:'chat_changed',PERSONA_CHANGED:'persona_changed',APP_READY:'ready',GENERATION_STOPPED:'stopped',WORLDINFO_UPDATED:'world_updated',MESSAGE_RECEIVED:'message_received',CHARACTER_MESSAGE_RENDERED:'character_message_rendered',GENERATION_STARTED:'generation_started',GENERATION_ENDED:'generation_ended',GROUP_WRAPPER_FINISHED:'group_wrapper_finished',MESSAGE_SWIPED:'message_swiped',MESSAGE_DELETED:'message_deleted',MORE_MESSAGES_LOADED:'more_messages_loaded'},
 events:{on(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).push(fn)},makeFirst(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).unshift(fn)},async emit(type,...args){for(const fn of listeners.get(type)||[])await fn(...args)},removeListener(){}},
 power:{persona_description_lorebook:'Канон',persona_description:'Краткое ядро.',reasoning:{},persona_descriptions:{'aya.png':{lorebook:'Канон'}}},
 ctx:{chat:[{mes:'Мать научила меня зашивать раны.',is_user:true,name:'Ая'},{mes:'Она взяла иглу.',name:'Рассказчик',swipe_id:0}],chatMetadata:{integrity:'fixture-a'},characters:[{avatar:'npc.png'}],characterId:0,groupId:null,name1:'Ая',mainApi:'openai',onlineStatus:'connected',maxContext:32000,
@@ -49,6 +49,7 @@ extensionSettings:JSON.parse(localStorage.getItem('fixtureSettings')||'{}'),getC
 async generateRawData(params){window.fixture.lastPrompt=params.prompt;window.fixture.calls++;return {choices:[{message:{content:JSON.stringify(window.fixture.answer)}}]};}}};
 const startupChat=JSON.parse(sessionStorage.getItem('fixtureStartupChat')||'null');
 if(startupChat){Object.assign(fixture.ctx,startupChat);fixture.answer={status:'no_changes',reason:'No new facts.',suggestions:[]};}
+fixture.receiveReply=async(id,type)=>{await fixture.events.emit(fixture.types.MESSAGE_RECEIVED,id,type);await fixture.events.emit(fixture.types.CHARACTER_MESSAGE_RENDERED,id,type);};
 fixture.ctx.powerUserSettings=fixture.power;window.jQuery=fn=>fn();
 fixture.notices=[];window.toastr=Object.fromEntries(['info','success','error'].map(level=>[level,(message,title,options)=>fixture.notices.push({level,message,title,options})]));
 </script><script type="module" src="/scripts/extensions/third-party/BB-Persona-Weaver/index.js"></script></body></html>`;
@@ -103,12 +104,53 @@ const finishReply = page => page.evaluate(async () => {
     fixture.generating = true;
     const reply = { mes: 'New successful reply' };
     ctx.chat.push(reply);
-    await events.emit(types.MESSAGE_RECEIVED, ctx.chat.length - 1, 'normal');
+    await fixture.receiveReply(ctx.chat.length - 1, 'normal');
     Object.assign(reply, { swipe_id: 0, swipes: [reply.mes] });
     fixture.generating = false;
     await events.emit(types.GENERATION_ENDED, ctx.chat.length);
 });
 try {
+    const parsedReply = await browser.newPage();
+    await parsedReply.goto(fixtureUrl);
+    await setupAuto(parsedReply);
+    await parsedReply.evaluate(async () => {
+        const { events, types, ctx } = fixture;
+        Object.assign(ctx.extensionSettings['Persona-Canon'], { mode: 'profile', profileId: 'text', autoMessages: 10 });
+        ctx.chat = [{ mes: 'Greeting' }];
+        await fixture.receiveReply(0, 'first_message');
+        events.on(types.MESSAGE_RECEIVED, id => {
+            // SillyTavern registers its reasoning parser as a MESSAGE_RECEIVED listener.
+            ctx.chat[id].mes = ctx.chat[id].mes.replace(/^<think>[\s\S]*?<\/think>\s*/, '');
+        });
+        fixture.addUser = () => ctx.chat.push({ mes: `User turn ${ctx.chat.length}`, is_user: true });
+        fixture.addModel = async () => {
+            const id = ctx.chat.length;
+            await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
+            fixture.generating = true;
+            const reply = { mes: `<think>Hidden provider notes</think> Final model reply ${id}` };
+            ctx.chat.push(reply);
+            await fixture.receiveReply(id, 'normal');
+            Object.assign(reply, { swipe_id: 0, swipes: [reply.mes] });
+            fixture.generating = false;
+            await events.emit(types.GENERATION_ENDED, ctx.chat.length);
+        };
+        for (let turn = 0; turn < 4; turn++) {
+            fixture.addUser();
+            await fixture.addModel();
+        }
+    });
+    await parsedReply.waitForTimeout(1200);
+    assert.equal(await parsedReply.evaluate(() => fixture.profileCalls), 0);
+    await parsedReply.evaluate(() => fixture.addUser());
+    await parsedReply.waitForTimeout(1200);
+    assert.equal(await parsedReply.evaluate(() => fixture.profileCalls), 0, 'The tenth message is a user turn');
+    await parsedReply.evaluate(() => fixture.addModel());
+    await parsedReply.waitForFunction(() => fixture.profileCalls === 1, undefined, { timeout: 5000 });
+    const parsedPrompt = await parsedReply.evaluate(() => fixture.lastProfilePrompt);
+    assert.ok(parsedPrompt.includes('Final model reply 10'));
+    assert.ok(!parsedPrompt.includes('Hidden provider notes'));
+    await parsedReply.close();
+
     const previewPage = await browser.newPage({ viewport: { width: 320, height: 900 } });
     await previewPage.goto(fixtureUrl);
     await setupAuto(previewPage);
@@ -262,7 +304,7 @@ try {
         const { events, types } = fixture;
         await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
         await events.emit(types.GENERATION_ENDED, fixture.ctx.chat.length);
-        await events.emit(types.MESSAGE_RECEIVED, 10, 'normal');
+        await fixture.receiveReply(10, 'normal');
         await events.emit(types.MESSAGE_DELETED, 10);
     });
     await failedReply.waitForTimeout(1200);
@@ -274,7 +316,7 @@ try {
         fixture.setStreamingProcessor({ messageId: 10, isStopped: true });
         await events.emit(types.GENERATION_ENDED, fixture.ctx.chat.length);
         fixture.setStreamingProcessor(null);
-        await events.emit(types.MESSAGE_RECEIVED, 10, 'normal');
+        await fixture.receiveReply(10, 'normal');
     });
     await failedReply.waitForTimeout(1200);
     assert.equal(await failedReply.evaluate(() => fixture.calls), 0, 'A failed stream must not trigger a scan even when it published partial text');
@@ -284,8 +326,8 @@ try {
         const reply = { mes: 'A successful non-streaming reply' };
         fixture.ctx.chat.push(reply);
         fixture.generating = true;
-        await events.emit(types.MESSAGE_RECEIVED, 11, 'normal');
-        // The real saveReply initializes the first swipe only after MESSAGE_RECEIVED.
+        await fixture.receiveReply(11, 'normal');
+        // The real saveReply initializes the first swipe after rendering.
         Object.assign(reply, { swipe_id: 0, swipes: [reply.mes] });
         fixture.generating = false;
         await events.emit(types.GENERATION_ENDED, fixture.ctx.chat.length);
@@ -300,7 +342,7 @@ try {
         ctx.chat = [...chat, { mes: 'Successful reply after reload', swipe_id: 0 }];
         ctx.extensionSettings['Persona-Canon'] = { autoEnabled: true, autoMessages: 1 };
         fixture.answer = { status: 'no_changes', reason: 'No new facts.', suggestions: [] };
-        await events.emit(types.MESSAGE_RECEIVED, ctx.chat.length - 1, 'normal');
+        await fixture.receiveReply(ctx.chat.length - 1, 'normal');
         await events.emit(types.GENERATION_ENDED, ctx.chat.length);
     }, savedChat);
     await failedReply.waitForFunction(() => fixture.notices.some(notice => notice.title.includes('Автоанализ завершён')));
@@ -320,7 +362,7 @@ try {
         ctx.chat.push({ mes: 'Last group member reply', swipe_id: 0 });
         await events.emit(types.GENERATION_STARTED, 'normal', {}, false);
         await events.emit(types.GENERATION_ENDED, ctx.chat.length);
-        await events.emit(types.MESSAGE_RECEIVED, 2, 'normal');
+        await fixture.receiveReply(2, 'normal');
     });
     await groupReply.waitForTimeout(1200);
     assert.equal(await groupReply.evaluate(() => fixture.calls), 0);
@@ -341,7 +383,7 @@ try {
             ctx.extensionSettings['Persona-Canon'] = { mode: 'profile', profileId: 'text', autoEnabled: true, autoMessages: 1 };
             fixture.answer = { status: 'no_changes', reason: 'Looks valid.', suggestions: [] };
             fixture.profileChoice = { finish_reason: finishReason };
-            await events.emit(types.MESSAGE_RECEIVED, 1, 'normal');
+            await fixture.receiveReply(1, 'normal');
             await events.emit(types.GENERATION_ENDED, ctx.chat.length);
         }, finishReason);
         await page.waitForFunction(text => fixture.notices.some(notice => notice.level === 'error' && notice.message.includes(text)), errorText);
@@ -474,7 +516,7 @@ try {
     await boundaryPage.evaluate(async () => {
         fixture.generating = false;
         fixture.ctx.chat[2].mes = 'Она убрала иглу.';
-        await fixture.events.emit(fixture.types.MESSAGE_RECEIVED, 2);
+        await fixture.receiveReply(2);
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
     assert.equal(await checkedAt(1).count(), 1, 'Receiving an unscanned reply leaves the boundary and its caption in place');
@@ -732,7 +774,7 @@ try {
             });
         };
     });
-    await page.evaluate(() => fixture.events.emit('message_received', 1, 'normal'));
+    await page.evaluate(() => fixture.receiveReply(1, 'normal'));
     await page.waitForFunction(() => fixture.calls === 1 && fixture.resolveAnalysis);
     await page.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
     await page.locator('.pc-activity').getByText('Автоанализ', { exact: false }).waitFor();
@@ -789,7 +831,7 @@ try {
     await page.getByLabel('Автоматический анализ', { exact: true }).check();
     await page.getByRole('button', { name: 'Закрыть', exact: true }).click();
     const beforeCancelledWrites = writes;
-    await page.evaluate(() => fixture.events.emit('message_received', 1, 'normal'));
+    await page.evaluate(() => fixture.receiveReply(1, 'normal'));
     await page.waitForFunction(() => fixture.calls === 2);
     await page.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
     await page.locator('.pc-activity').getByText('Автоанализ', { exact: false }).waitFor();
@@ -826,10 +868,10 @@ try {
     });
     await page.getByRole('button',{name:'Закрыть',exact:true}).click();
     const beforeAutoPartialWrites=writes;
-    await page.evaluate(()=>fixture.events.emit('message_received', 1, 'normal'));
+    await page.evaluate(() => fixture.receiveReply(1, 'normal'));
     await page.waitForFunction(()=>fixture.notices.some(n=>n.message.includes('Сохранено записей: 1')));
     assert.equal(writes,beforeAutoPartialWrites+1);
-    await page.evaluate(()=>fixture.events.emit('message_received', 1, 'normal'));
+    await page.evaluate(() => fixture.receiveReply(1, 'normal'));
     await page.waitForTimeout(1300);
     assert.equal(await page.evaluate(()=>fixture.partialCalls),1);
     await page.getByRole('button',{name:'Persona Weaver',exact:true}).click();
