@@ -8,7 +8,8 @@ import { getTextGenModel } from '../../../textgen-settings.js';
 import { getStringHash } from '../../../utils.js';
 import { ConnectionManagerRequestService } from '../../shared.js';
 import { createWorldInfoEntry, reloadEditor, updateWorldInfoList, world_names, worldInfoCache } from '../../../world-info.js';
-import { assertCompletionAllowed } from './connections.mjs';
+import { apiBase, assertCompletionAllowed } from './connections.mjs';
+import { guesstimate } from '../../../tokenizers.js';
 import { contextIdentity, messageAnchor, rangeCoverage, replyGenerationKey, selectSources, sourcesAreCurrent, unprocessedRanges } from './core.mjs';
 import { CanonController } from './controller.mjs';
 import { appendFailedReply, appendRun, loadState, onJournalChange, saveState, withBrowserLock } from './storage.mjs';
@@ -19,24 +20,35 @@ import { showAutomationNotice } from './notifications.mjs';
 
 const NAME = 'Persona-Canon';
 const PENDING_REPLY_KEY = 'persona-canon-pending-auto-reply';
-const defaults = { mode: 'current', profileId: '', url: '', customApiKey: '', model: '', timeout: 120, maxTokens: 4096, budget: 32000,
+const defaults = { mode: 'current', profileId: '', url: '', customApiKey: '', customKeyBase: '', allowHostTokenizer: false, model: '', timeout: 120, maxTokens: 4096, budget: 32000,
     prompt: '', compressionPrompt: '', saveEvents: false, entryOrderMode: 'manual', entryOrderValue: 100, entryReverseStart: 9999, entryConstant: false, entryVectorized: false, entryExcludeRecursion: false, entryPreventRecursion: false,
     autoEnabled: false, autoTrigger: 'messages', autoMessages: 20, autoTokens: 4000, autoBuffer: 0, autoSave: false, showScanBoundary: true };
 // Match Enhance: persist the custom API key with the user's extension settings.
-const getKey = () => settings().customApiKey;
+function keyBase(url) {
+    try { return apiBase(url); } catch { return ''; }
+}
+function getKey(config = settings()) {
+    return config.customKeyBase && config.customKeyBase === keyBase(config.url) ? config.customApiKey : '';
+}
 let refreshView = () => {};
 
 function settings() {
     const ctx = getContext();
     const stored = ctx.extensionSettings[NAME] ?? {};
     const result = { ...defaults, ...stored };
+    for (const [field, fallback] of Object.entries(defaults)) {
+        if (typeof fallback === 'boolean' && typeof result[field] !== 'boolean') result[field] = fallback;
+        if (typeof fallback === 'string' && typeof result[field] !== 'string') result[field] = fallback;
+    }
+    if (Object.hasOwn(stored, 'mode') && !['current', 'profile', 'custom'].includes(stored.mode)) result.autoEnabled = false;
     result.mode = ['current', 'profile', 'custom'].includes(result.mode) ? result.mode : 'current';
     result.entryOrderMode = ['auto', 'reverse', 'manual'].includes(result.entryOrderMode) ? result.entryOrderMode : 'manual';
     for (const key of ['entryOrderValue', 'entryReverseStart']) result[key] = Number.isFinite(Number(result[key])) ? Math.min(9999, Math.max(0, Math.trunc(Number(result[key])))) : defaults[key];
     for (const [key, min, max] of [['timeout', 15, 600], ['maxTokens', 256, 32000], ['budget', 1024, 2000000], ['autoMessages', 1, 1000], ['autoTokens', 100, 200000], ['autoBuffer', 0, 50]]) {
         result[key] = Math.min(max, Math.max(min, Math.floor(Number(result[key]) || defaults[key])));
     }
-    result.customApiKey = typeof result.customApiKey === 'string' ? result.customApiKey : '';
+    // Older versions stored one key and URL together. Bind before any URL patch.
+    if (!Object.hasOwn(stored, 'customKeyBase') && result.customApiKey) result.customKeyBase = keyBase(result.url);
     return result;
 }
 
@@ -54,23 +66,32 @@ function capture() {
 const bookSnapshots = new WeakMap();
 const normalizedBookName = name => name.normalize('NFC').toLowerCase();
 
-async function listBookNames() {
+async function bookListing() {
     const listing = await fetch('/api/worldinfo/list', { method: 'POST', cache: 'no-store', headers: getContext().getRequestHeaders() });
     if (!listing.ok) throw new Error('Не удалось проверить наличие лорбука.');
     const books = await listing.json();
     if (!Array.isArray(books) || !books.every(book => typeof book?.file_id === 'string')) throw new Error('Некорректный список лорбуков.');
-    return books.map(book => book.file_id);
+    return { names: books.map(book => book.file_id), conditional: listing.headers.get('X-World-Info-Conditional-Edit') === '1' };
+}
+
+async function listBookNames() {
+    return (await bookListing()).names;
 }
 
 async function readBook(name, { forWrite = false } = {}) {
     // Stock /get also returns an empty book for a missing file.
-    if (!(await listBookNames()).includes(name)) throw new Error('Лорбук не найден. Возможно, он удалён или переименован. Обновите привязку.');
+    const { names, conditional } = await bookListing();
+    if (!names.includes(name)) throw new Error('Лорбук не найден. Возможно, он удалён или переименован. Обновите привязку.');
     const response = await fetch('/api/worldinfo/get', { method: 'POST', cache: 'no-store',
         headers: getContext().getRequestHeaders(), body: JSON.stringify({ name }) });
     if (!response.ok) throw new Error(`Не удалось прочитать лорбук: HTTP ${response.status}.`);
     const data = await response.json();
     if (!data || typeof data.entries !== 'object' || Array.isArray(data.entries) || data.entries === null) throw new Error('Некорректный формат лорбука.');
-    if (forWrite) bookSnapshots.set(data, JSON.stringify(data));
+    if (forWrite) {
+        const revision = response.headers.get('X-World-Info-Revision');
+        if (conditional && !/^[a-f0-9]{64}$/.test(revision ?? '')) throw new Error('Не удалось проверить версию лорбука. Сохранение остановлено.');
+        bookSnapshots.set(data, { json: JSON.stringify(data), revision: conditional ? revision : undefined });
+    }
     return data;
 }
 
@@ -86,23 +107,28 @@ async function withBookWriteLock(name, work) {
 }
 
 async function writeBook(name, book, { create = false, assertCurrent } = {}) {
+    const payload = { name, data: book };
     if (create) {
-        const books = await listBookNames();
+        const { names: books, conditional } = await bookListing();
+        if (conditional) payload.expectedRevision = null;
         if (books.some(existing => normalizedBookName(existing) === normalizedBookName(name))) {
             throw new Error('Лорбук с таким названием уже существует. Выберите другое название или привяжите существующий.');
         }
     } else {
-        const latest = await readBook(name);
-        if (bookSnapshots.get(book) !== JSON.stringify(latest)) {
+        const snapshot = bookSnapshots.get(book);
+        const latest = bookSnapshots.get(await readBook(name, { forWrite: true }));
+        if (!snapshot || snapshot.json !== latest.json || snapshot.revision !== latest.revision) {
             throw new Error('Лорбук изменился в другой вкладке или на другом устройстве. Проверьте операцию в истории перед повтором.');
         }
+        if (snapshot.revision !== undefined) payload.expectedRevision = snapshot.revision;
     }
     assertCurrent?.();
     let response;
     try {
         response = await fetch('/api/worldinfo/edit', { method: 'POST', headers: getContext().getRequestHeaders(),
-            body: JSON.stringify({ name, data: book }) });
+            body: JSON.stringify(payload) });
     } catch { throw new Error('Ответ сохранения не получен. Проверьте операцию в истории перед повтором.'); }
+    if (response.status === 409) throw new Error(create ? 'Лорбук с таким названием уже создан. Обновите список книг.' : 'Лорбук изменился перед записью. Обновите книгу и проверьте операцию в истории.');
     if (!response.ok) throw new Error(`Лорбук не сохранён: HTTP ${response.status}. Операция осталась в истории.`);
     if ((await response.json()).ok !== true) throw new Error('Сервер не подтвердил запись. Проверьте операцию в истории.');
     worldInfoCache.set(name, book);
@@ -147,7 +173,10 @@ const host = {
         const ctx = getContext();
         return ctx.mainApi === 'openai' ? getChatCompletionModel() : ctx.mainApi === 'textgenerationwebui' ? getTextGenModel() : ctx.mainApi;
     },
-    countTokens: text => getContext().getTokenCountAsync(text),
+    countTokens(text, config = settings()) {
+        if (config.mode !== 'current' && !(config.allowHostTokenizer && settings().allowHostTokenizer)) return guesstimate(text);
+        return getContext().getTokenCountAsync(text);
+    },
     contextLimit() { const config = settings(); return config.mode === 'current' ? Math.min(config.budget, getContext().maxContext || config.budget) : config.budget; },
     makeEntry: book => createWorldInfoEntry('', book),
     async profileRequest(id, messages, maxTokens, signal) {
@@ -182,18 +211,24 @@ const host = {
 
 const controller = new CanonController({ ...host, onStateChanged: scheduleScanBoundaries, onIdle: scheduleAutomation });
 const uiHost = {
-    ...host, settings, getKey, setKey: key => uiHost.saveSettings({ customApiKey: key.trim() }),
+    ...host, settings, getKey, keyBase,
+    setKey: key => uiHost.saveSettings({ customApiKey: key.trim(), customKeyBase: key ? keyBase(settings().url) : '' }),
     saveSettings(patch) {
         const next = { ...settings(), ...patch };
         getContext().extensionSettings[NAME] = Object.fromEntries(Object.keys(defaults).map(key => [key, next[key]]));
         saveSettingsDebounced();
         automation.resume();
         if (!next.autoEnabled) setPendingReply(null);
-        scheduleScanBoundaries();
+        if (Object.hasOwn(patch, 'showScanBoundary')) scheduleScanBoundaries();
     },
-    automationStatus: () => {
-        if (!settings().autoEnabled) return 'Выключено';
-        return pendingReply && !automation.blocked ? 'Проверка порога отложена' : automation.status;
+    async automationStatus(context) {
+        const config = settings();
+        if (!config.autoEnabled) return 'Выключено';
+        if (!context) return 'Откройте чат для расчёта порога.';
+        if (automation.blocked || automation.running) return automation.status;
+        const plan = await automation.nextBatch(context, await controller.state(context), config);
+        const queued = pendingReply && isCurrentReply(pendingReply);
+        return (queued ? 'Проверка порога отложена. ' : '') + automation.describeBatch(plan, config);
     },
     automationActivity: () => automation.activity,
     async previewAutomaticRange(context, state) {
@@ -306,11 +341,18 @@ function isWeaverOpen() {
 function isCurrentReply(reply) {
     try {
         const context = capture();
-        if (context.identity !== reply.identity || context.chat[reply.source.id] !== reply.message) return false;
+        if (context.identity !== reply.identity) return false;
+        const id = context.chat[reply.source.id] === reply.message ? reply.source.id : context.chat.indexOf(reply.message);
+        if (id < 0) return false;
         // SillyTavern initializes the first swipe after rendering a new reply.
         const source = reply.source.swipe === null && reply.message.swipe_id === 0
             ? { ...reply.source, swipe: 0 } : reply.source;
-        return sourcesAreCurrent(context.chat, [source]);
+        if (!sourcesAreCurrent(context.chat, [{ ...source, id }])) return false;
+        if (id !== reply.source.id) {
+            reply.source = { ...source, id };
+            if (pendingReply === reply) setPendingReply(reply);
+        }
+        return true;
     } catch { return false; }
 }
 
@@ -325,7 +367,7 @@ async function checkPendingReply() {
         const result = await withBrowserLock(key, renewLease => {
             if (revision !== chatRevision || !isCurrentReply(reply)) return;
             controller.invalidateState(reply.identity);
-            return automation.tick(renewLease);
+            return automation.tick(renewLease, () => revision === chatRevision);
         });
         if (result === false && revision === chatRevision && !pendingReply && settings().autoEnabled) setPendingReply(reply);
     } catch (error) {
@@ -406,7 +448,10 @@ async function renderScanBoundaries(revision) {
 }
 
 for (const type of [event_types.MESSAGE_DELETED, event_types.MESSAGE_EDITED, event_types.MESSAGE_UPDATED, event_types.MESSAGE_SWIPED]) {
-    if (type) eventSource.on(type, () => { scheduleScanBoundaries(); refreshView(); });
+    if (type) eventSource.on(type, () => {
+        if (type === event_types.MESSAGE_DELETED && pendingReply && !isCurrentReply(pendingReply)) setPendingReply(null);
+        scheduleScanBoundaries(); refreshView();
+    });
 }
 function refreshChatView() {
     scheduleScanBoundaries();

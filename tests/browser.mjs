@@ -25,6 +25,7 @@ const answer = { suggestions: [{ target: null, category: 'skills', title: 'На�
     content: 'Умеет зашивать раны.', keywords: ['/раны/iu', '/wounds/iu'], reason: 'Прямое утверждение. <img src=x onerror=alert(1)>', conflict: false,
     evidence: [{ messageId: 0, quote: 'Мать научила меня зашивать раны.' }] }] };
 const modules = {
+    '/scripts/tokenizers.js': 'export const guesstimate = text => Math.ceil(new TextEncoder().encode(text).length / 3.35);',
     '/scripts/extensions.js': 'export const getContext = () => window.fixture.ctx;',
     '/script.js': 'export const eventSource=window.fixture.events; export const event_types=window.fixture.types; export const isGenerating=()=>Boolean(window.fixture.generating); export let streamingProcessor=null; window.fixture.setStreamingProcessor=value=>{streamingProcessor=value;}; export const saveSettingsDebounced=()=>localStorage.setItem("fixtureSettings",JSON.stringify(window.fixture.ctx.extensionSettings));',
     '/scripts/personas.js': 'export let user_avatar="aya.png"; export const getOrCreatePersonaDescriptor=()=>window.fixture.power.persona_descriptions[user_avatar]; export function setPersonaDescription(){}',
@@ -110,6 +111,121 @@ const finishReply = page => page.evaluate(async () => {
     await events.emit(types.GENERATION_ENDED, ctx.chat.length);
 });
 try {
+    // Isolate both conditional and legacy protocols. A late external edit must survive.
+    const guarded = await browser.newPage();
+    guarded.setDefaultTimeout(5000);
+    let revision = 'a'.repeat(64), external = { entries: {} }, reads = 0, edits = 0;
+    await guarded.route('**/api/worldinfo/*', async route => {
+        const request = route.request();
+        if (request.url().endsWith('/list')) return route.fulfill({ json: [{ file_id: 'Канон' }], headers: { 'X-World-Info-Conditional-Edit': '1' } });
+        if (request.url().endsWith('/get')) {
+            if (++reads === 4) await guarded.evaluate(() => { fixture.ctx.chat[0].mes = 'Изменено'; });
+            return route.fulfill({ json: external, headers: { 'X-World-Info-Revision': revision } });
+        }
+        const payload = request.postDataJSON();
+        edits++;
+        if (edits === 1) {
+            external.entries[55] = { uid: 55, content: 'Другая запись' };
+            revision = 'b'.repeat(64);
+        }
+        if (payload.expectedRevision !== (payload.name === 'Канон' ? revision : null)) return route.fulfill({ status: 409, json: {} });
+        external = payload.data;
+        return route.fulfill({ json: { ok: true } });
+    });
+    await guarded.goto(fixtureUrl);
+    const guardedButton = name => guarded.getByRole('button', { name, exact: true }).click();
+    await guardedButton('Persona Weaver');
+    await guardedButton('Анализировать');
+    await guardedButton('Принять и сохранить');
+    await guarded.getByText('Источники изменились.', { exact: false }).waitFor();
+    assert.equal(edits, 0);
+    await guarded.evaluate(() => { fixture.ctx.chat[0].mes = 'Мать научила меня зашивать раны.'; });
+    await guarded.getByRole('tab', { name: 'История' }).click();
+    const retryWrite = () => guardedButton('Проверить / повторить незавершённую запись');
+    await retryWrite();
+    await guarded.getByText('Лорбук изменился перед записью.', { exact: false }).waitFor();
+    assert.deepEqual(Object.keys(external.entries), ['55']);
+    await retryWrite();
+    await guarded.getByText('Состояние операции проверено.', { exact: true }).waitFor();
+    assert.deepEqual(Object.keys(external.entries), ['0', '55']);
+    assert.equal(edits, 2);
+    await guardedButton('Настройки');
+    await guarded.getByText('Лорбук персоны', { exact: true }).first().click();
+    await guarded.getByText('Создать лорбук', { exact: true }).click();
+    await guardedButton('Создать и привязать');
+    await guarded.getByText('Лорбук создан и привязан к персоне.', { exact: true }).waitFor();
+    assert.equal(edits, 3);
+    await guarded.close();
+
+    const privacy = await browser.newPage();
+    privacy.setDefaultTimeout(5000);
+    await privacy.goto(fixtureUrl);
+    await privacy.evaluate(() => {
+        fixture.ctx.extensionSettings['Persona-Canon'] = { mode: 'custom', url: 'https://a.invalid/v1',
+            customApiKey: 'fixture-only', model: 'old', autoEnabled: 'false', autoSave: 'false', autoMessages: 1 };
+        fixture.hostCounts = 0;
+        fixture.ctx.getTokenCountAsync = async () => { fixture.hostCounts++; return 100; };
+        const upstream = window.fetch;
+        window.fetch = async (url, options) => {
+            if (url.startsWith('/')) return upstream(url, options);
+            fixture.destination = [url, Boolean(options.headers.Authorization)];
+            return Response.json(url.endsWith('/models') ? { data: [] } : { choices: [{ message: { content: JSON.stringify(fixture.answer) } }] });
+        };
+    });
+    const privacyButton = name => privacy.getByRole('button', { name, exact: true }).click();
+    await privacyButton('Persona Weaver');
+    await privacyButton('Настройки');
+    await privacy.getByText('Автосоздание записей', { exact: true }).click();
+    assert.equal(await privacy.getByLabel('Автоматический анализ', { exact: true }).isChecked(), false);
+    assert.equal(await privacy.getByLabel('Автоматически сохранять проверенные находки').isChecked(), false);
+    const endpoint = privacy.getByLabel('URL API', { exact: true });
+    await endpoint.fill('https://b.invalid/v1');
+    await endpoint.press('Tab');
+    await privacyButton('Загрузить модели');
+    await privacy.waitForFunction(() => fixture.destination);
+    assert.deepEqual(await privacy.evaluate(() => fixture.destination), ['https://b.invalid/v1/models', false]);
+    await endpoint.fill('https://a.invalid/v1/');
+    await endpoint.press('Tab');
+    assert.equal(await privacy.getByLabel('API-ключ', { exact: true }).inputValue(), 'fixture-only');
+    await privacy.getByLabel('Модель', { exact: true }).fill('new');
+    await privacy.keyboard.press('Tab');
+    await privacyButton('Готово');
+    await privacy.getByText('Скрытые сообщения', { exact: true }).click();
+    await privacyButton('Анализировать');
+    await privacy.locator('.pc-item').first().waitFor();
+    assert.equal(await privacy.evaluate(() => fixture.hostCounts), 0);
+    await privacyButton('Настройки');
+    await privacy.getByText('Дополнительно', { exact: true }).click();
+    await privacy.getByLabel('Разрешить токенизатор ST', { exact: false }).check();
+    await privacyButton('Готово');
+    await privacyButton('Повторить');
+    await privacy.waitForFunction(() => fixture.hostCounts === 1);
+    await privacyButton('Закрыть');
+    await privacy.evaluate(async () => { fixture.ctx.chatMetadata.integrity = 'next'; await fixture.events.emit('chat_changed'); });
+    await privacyButton('Persona Weaver');
+    assert.equal(await privacy.getByLabel('Скрытые сообщения').isChecked(), false);
+    await privacy.close();
+
+    const draftContext = await browser.newContext();
+    const author = await draftContext.newPage(), reviewer = await draftContext.newPage();
+    for (const tab of [author, reviewer]) {
+        tab.setDefaultTimeout(5000);
+        await tab.goto(fixtureUrl);
+        await tab.locator('#persona-canon-menu').click();
+        if (tab === author) await tab.getByRole('button', { name: 'Анализировать', exact: true }).click();
+        await tab.locator('.pc-item').first().click();
+    }
+    await author.locator('.pc-diff textarea').fill('Локальный черновик');
+    await reviewer.getByRole('button', { name: 'Отклонить', exact: true }).click();
+    await author.getByText('Предложение больше не ожидает решения.', { exact: true }).waitFor();
+    author.once('dialog', dialog => dialog.dismiss());
+    await author.keyboard.press('Escape');
+    assert.equal(await author.locator('.pc-diff textarea').inputValue(), 'Локальный черновик');
+    author.once('dialog', dialog => dialog.accept());
+    await author.getByRole('button', { name: 'Закрыть', exact: true }).click();
+    await author.locator('dialog').waitFor({ state: 'detached' });
+    await draftContext.close();
+
     const parsedReply = await browser.newPage();
     await parsedReply.goto(fixtureUrl);
     await setupAuto(parsedReply);
@@ -179,22 +295,28 @@ try {
     assert.deepEqual(scanned, ['First included reply', 'Second included reply']);
     await previewPage.close();
 
-    for (const change of ['none', 'text', 'chat']) {
+    for (const change of ['none', 'text', 'chat', 'shift', 'removed', 'shift-reload']) {
         const pending = await browser.newPage();
         await pending.goto(fixtureUrl);
         await setupAuto(pending);
         await pending.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
         await finishReply(pending);
-        await pending.evaluate(change => {
+        await pending.evaluate(async change => {
             const { chat, chatMetadata, extensionSettings } = fixture.ctx;
             const last = chat.at(-1);
+            if (change.startsWith('shift') || change === 'removed') {
+                if (change === 'removed') chat.pop();
+                else chat.shift();
+                await fixture.events.emit(fixture.types.MESSAGE_DELETED, chat.length);
+            }
             if (change === 'text') last.mes += ' edited';
             const restoredMetadata = change === 'chat' ? { integrity: 'different-chat' } : chatMetadata;
             sessionStorage.setItem('fixtureStartupChat', JSON.stringify({ chat, chatMetadata: restoredMetadata }));
             localStorage.setItem('fixtureSettings', JSON.stringify(extensionSettings));
         }, change);
-        await pending.reload();
-        if (change === 'none') {
+        if (change === 'shift' || change === 'removed') await pending.getByRole('button', { name: 'Закрыть', exact: true }).click();
+        else await pending.reload();
+        if (change === 'none' || change.startsWith('shift')) {
             await waitForAuto(pending);
             assert.equal(await pending.evaluate(() => fixture.calls), 1, 'Reload resumes the already queued successful reply');
             await pending.reload();

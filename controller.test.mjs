@@ -843,6 +843,59 @@ test('coverage survives controller reload, navigation, book changes, edits and s
     f.context=copy(original);assert.equal((await check()).status,'done');
 });
 
+test('manual coverage splits progress without summing disconnected gaps', async () => {
+    const f = fixture();
+    f.context.chat = Array.from({ length: 22 }, (_, id) => ({ mes: String(id), send_date: id }));
+    f.answer = { status: 'no_changes', reason: 'Done', suggestions: [] };
+    const settings = { ...config, autoEnabled: true, autoMessages: 20 };
+    const auto = new CanonAutomation(f.controller, { ...f.host, settings: () => settings, isGenerating: () => false,
+        countTokens: async text => text.split('\n').length * 100 });
+    await f.analyze({ start: 9, end: 10 });
+    await auto.tick();
+    assert.match(auto.status, /11 \/ 20 .*20 сообщ/);
+    await f.analyze({ start: 17, end: 17 });
+    const preview = async () => (await auto.preview(f.context, await f.controller.state(f.context))).status;
+    assert.match(await preview(), /9 \/ 20 .*19 сообщ/);
+    Object.assign(settings, { autoTrigger: 'tokens', autoTokens: 2000, autoBuffer: 2 });
+    assert.match(await preview(), /900 \/ 2000 токенов.*17 сообщ/);
+    assert.equal(f.calls, 2);
+});
+
+test('late cancellation after navigation cannot pause the next chat', async () => {
+    const f = fixture();
+    let active = true;
+    const events = [];
+    const auto = new CanonAutomation(f.controller, { ...f.host, settings: () => ({ ...config, autoEnabled: true, autoMessages: 1 }),
+        isGenerating: () => false, getKey: () => '', notify: event => events.push(event.type) });
+    const original = f.host.currentRequest;
+    f.host.currentRequest = async () => {
+        active = false; f.context.identity = 'chat-b'; f.controller.cancel(); auto.resume();
+        throw new Error('cancelled');
+    };
+    await auto.tick(null, () => active);
+    assert.equal(auto.blocked, false);
+    assert.deepEqual(events, ['started']);
+    f.host.currentRequest = original;
+    await auto.tick();
+    assert.equal(f.states.get('chat-b').runs.length, 1);
+    assert.equal(f.states.has('chat-a'), false);
+});
+
+test('automatic saves distinguish pinned personas while preserving manual approval', async () => {
+    for (const [avatar, expected] of [['/thumbnail?type=persona&file=other.png', 0], ['User Avatars/other.png', 0],
+        ['/thumbnail?type=persona&file=aya.png', 1], ['User Avatars/aya.png', 1]]) {
+        const f = fixture();
+        f.context.chat[0].force_avatar = avatar;
+        const auto = new CanonAutomation(f.controller, { ...f.host, settings: () => ({ ...config, autoEnabled: true, autoMessages: 1, autoSave: true }),
+            isGenerating: () => false, getKey: () => '' });
+        await auto.tick();
+        assert.equal(f.writes, expected);
+        const [run] = (await f.controller.state(f.context)).runs;
+        if (!expected) await f.controller.apply(run.id, run.suggestions[0].id);
+        assert.equal(f.writes, 1);
+    }
+});
+
 test('automation skips a short old gap and scans the eligible tail in both trigger modes', async () => {
     for (const autoTrigger of ['messages', 'tokens']) {
         const f = fixture();

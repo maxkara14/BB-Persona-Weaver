@@ -130,7 +130,9 @@ Use a URL such as `https://example.com/v1`. The provider must allow requests fro
 
 **The separate API URL, model and key persist in SillyTavern settings.** The key survives page reloads and is stored in plain text in settings, as in Enhance. Clear the API key field to remove it. The key is excluded from prompts and journal exports. Errors never silently switch providers.
 
-Timeout, response length and the combined context budget are under **«Дополнительно»**. Token estimates use the current ST tokenizer and may differ from the selected model.
+Timeout, response length and the combined context budget are under **«Дополнительно»**. Profiles and separate APIs use a local UTF-8 size estimate by default. A shared opt-in allows the ST tokenizer, which may send text to the main chat server even during preview. Current mode uses the ST tokenizer.
+
+The key is bound to the base URL. Changing the address hides it. Return to the original address to remove the old key or enter a replacement.
 
 ## ⏱️ Automatic entries
 
@@ -145,6 +147,8 @@ Automation runs **after replies, while the Weaver window is closed**. Without au
 If the window is open, a reply is being generated, or Weaver is handling a manual operation, it rechecks the threshold when the current chat becomes idle. Switching chats or personas clears the deferred check. When two tabs have the same chat open at the same address, only one tab runs automatic analysis at a time.
 
 The recent-message buffer leaves a configurable number of eligible messages for later replies. It defaults to 0. With a threshold of 10 and a buffer of 2, the first analysis starts at 12 eligible messages and leaves the newest two for a later run. The buffer also applies to the token threshold.
+
+The threshold applies per continuous range. With a threshold of 20, manual analysis leaving gaps of 9 and 11 shows 11 / 20 and 20 available in total. Deleting an earlier message keeps the queued reply at its new position. Evidence suggesting a different user persona requires manual review.
 
 Open **Scene → «Превью сканирования»** (Scan preview) for the first and last message numbers and excerpts for the manual range and current automatic scan range. The automatic preview uses existing chat messages and applies the threshold, buffer, and context budget.
 
@@ -186,7 +190,7 @@ Normal activation means constant activation and vectorization are both off. Defa
 | **«Сцены»** | Inspect successful analyses, including empty results |
 | **«История»** | View versions, undo changes, recover unfinished saves and export the journal |
 
-Editing or swiping a message invalidates the entire original analyzed range without deleting its journal. Restoring the original messages restores coverage. Reloading, renaming the chat or switching the lorebook does not itself remove coverage. Overlapping ranges and unprocessed gaps are tracked. Each chat or branch has its own journal.
+Editing or swiping a message makes the original findings stale. Unchanged messages keep their coverage. Restoring the original messages restores coverage. Reloading, renaming the chat or switching the lorebook does not itself remove coverage. Overlapping ranges and unprocessed gaps are tracked. Each chat or branch has its own journal.
 
 Before saving, Weaver rereads the book and compares the baseline entry. Later manual changes block replacement or rollback. If a save acknowledgement is lost, **«Проверить / повторить незавершённую запись»** checks the book before retrying, preventing duplicate creation.
 
@@ -198,7 +202,7 @@ The lorebook is saved in SillyTavern. Pending findings, analysis results and his
 
 Export history from the extension if you want a copy. Exports include roleplay text. Weaver reports when the journal grows too large rather than silently deleting older results.
 
-Edit a book in one tab at a time: simultaneous changes from multiple windows can conflict. Sources help you review findings, but read the proposed text before saving.
+Edit a book in one tab at a time: simultaneous changes from multiple windows can conflict. Sources help you review findings, but read the proposed text before saving. Servers supporting conditional edits reject stale Weaver writes. On stock servers, a concurrent edit after the final check may be lost. Book metadata includes quotes and chat names.
 
 ---
 

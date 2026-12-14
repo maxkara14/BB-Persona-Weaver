@@ -56,6 +56,22 @@ export function sourcesAreCurrent(chat, sources) {
     });
 }
 
+// ST may pin different user personas within one conversation.
+export function needsAuthorReview(chat, persona, personaName, evidence) {
+    return evidence.some(({ messageId, author }) => {
+        if (author !== 'user') return false;
+        const message = chat[messageId];
+        const avatar = message?.force_avatar;
+        if (!avatar) return Boolean(message?.name && message.name !== personaName);
+        if (typeof avatar !== 'string') return true;
+        if (avatar.startsWith('User Avatars/')) return avatar !== 'User Avatars/' + persona;
+        try {
+            const url = new URL(avatar, 'https://local.invalid');
+            return url.pathname !== '/thumbnail' || url.searchParams.get('type') !== 'persona' || url.searchParams.get('file') !== persona;
+        } catch { return true; }
+    });
+}
+
 function requiredText(value, label, maxLength, prose = true) {
     if (prose && typeof value === 'string') value = normalizeSpaces(value);
     if (typeof value !== 'string' || !normalizeSpaces(value).trim() || value.length > maxLength) {

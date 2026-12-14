@@ -96,7 +96,11 @@ export function createInterface(controller, host, subscribe) {
     }
 
     async function close() {
-        try { await flush(); } catch (error) { say(error.message, true); return; }
+        try { await flush(); } catch (error) {
+            say(error.message, true);
+            if (!confirm('Черновик не сохранён. Закрыть окно и отбросить несохранённые правки? Отмените закрытие, чтобы скопировать текст.')) return;
+            drafts.clear();
+        }
         dialog?.close(); dialog?.remove(); dialog = null;
         host.onClose?.();
     }
@@ -138,12 +142,24 @@ export function createInterface(controller, host, subscribe) {
         }
         if (config.mode === 'custom') {
             const url = input(config.url, 'url'); url.placeholder = 'https://example.com/v1';
-            url.onchange = () => { loadedModels = []; host.saveSettings({ url: url.value.trim() }); };
             const key = input(host.getKey(), 'password'); key.autocomplete = 'off'; key.oninput = () => host.setKey(key.value);
+            key.readOnly = !host.keyBase(config.url);
+            url.oninput = () => { key.readOnly = !host.keyBase(url.value.trim()); };
             const model = input(config.model); model.setAttribute('list', 'pc-models');
+            url.onchange = () => {
+                const next = url.value.trim();
+                const changed = host.keyBase(next) !== host.keyBase(host.settings().url);
+                host.saveSettings(changed ? { url: next, model: '' } : { url: next });
+                if (changed) {
+                    loadedModels = []; models.replaceChildren(); picker?.remove();
+                    model.value = ''; key.value = host.getKey();
+                    say('Адрес изменён. Проверьте модель и ключ для этого адреса.');
+                }
+            };
+            key.onfocus = () => { if (!host.keyBase(url.value.trim())) say('Сначала укажите корректный URL API.', true); };
             model.onchange = () => { host.saveSettings({ model: model.value.trim() }); void render(); };
             const models = el('datalist'); models.id = 'pc-models';
-            form.append(field('URL API', url), field('API-ключ', key), el('p', 'Ключ сохраняется в настройках SillyTavern.', 'pc-muted'));
+            form.append(field('URL API', url), field('API-ключ', key), el('p', 'Ключ сохраняется для одного адреса. Ввод нового заменит прежний. Используйте HTTPS вне локального компьютера.', 'pc-muted'));
             const modelRow = el('div', undefined, 'pc-input-action'); modelRow.append(field('Модель', model));
             modelRow.append(iconButton('↻', 'Загрузить модели', () => {
                 // Snapshot changed fields before disabling controls.
@@ -160,10 +176,12 @@ export function createInterface(controller, host, subscribe) {
                 }, 'Список моделей загружен. Это не проверка генерации.', true);
             })); form.append(modelRow, models);
             for (const id of loadedModels) { const option = el('option'); option.value = id; models.append(option); }
+            let picker;
             if (loadedModels.length) {
-                const picker = select([['', 'Выберите модель'], ...loadedModels.map(id => [id, id])], config.model);
-                picker.onchange = () => { host.saveSettings({ model: picker.value }); void render(); };
-                form.append(field('Доступные модели', picker));
+                const choices = select([['', 'Выберите модель'], ...loadedModels.map(id => [id, id])], config.model);
+                choices.onchange = () => { host.saveSettings({ model: choices.value }); void render(); };
+                picker = field('Доступные модели', choices);
+                form.append(picker);
             }
             const help = el('details', undefined, 'pc-api-help');
             help.append(el('summary', 'О подключении'), el('p', 'OpenAI-совместимый API с разрешённым CORS. Если список моделей недоступен, введите модель вручную. Ключ хранится в настройках в открытом виде, как в Enhance; в промпт и журнал не передаётся.', 'pc-muted'));
@@ -178,7 +196,14 @@ export function createInterface(controller, host, subscribe) {
             value.onchange = () => { host.saveSettings({ [name]: value.value }); void render(); };
             limits.append(field(title, value));
         }
-        advanced.append(el('p', 'Контекст — общий бюджет входа и ответа. Оценка использует токенизатор ST; для другой модели бюджет задаётся вручную.', 'pc-muted'));
+        advanced.append(el('p', 'Контекст — общий бюджет входа и ответа. Для другой модели бюджет задаётся вручную.', 'pc-muted'));
+        if (config.mode !== 'current') {
+            const tokenizer = input('', 'checkbox'); tokenizer.checked = config.allowHostTokenizer;
+            tokenizer.onchange = () => host.saveSettings({ allowHostTokenizer: tokenizer.checked });
+            const label = el('label', undefined, 'pc-check');
+            label.append(tokenizer, el('span', 'Разрешить токенизатор ST для профилей и отдельного API'));
+            advanced.append(label, el('p', 'По умолчанию оценка локальная и приблизительная. При включении ST может передать тексты серверу основного чата даже при превью.', 'pc-muted'));
+        }
         section.append(advanced);
         const block = title => {
             const details = el('details', undefined, 'pc-settings-section'); details.append(el('summary', title)); section.append(details);
@@ -235,7 +260,20 @@ export function createInterface(controller, host, subscribe) {
         auto.append(field('Свежих сообщений оставлять в буфере', buffer));
         const save = input('', 'checkbox'); save.checked = Boolean(config.autoSave); save.onchange = () => host.saveSettings({ autoSave: save.checked });
         const saveLabel = el('label', undefined, 'pc-check'); saveLabel.append(save, el('span', 'Автоматически сохранять проверенные находки')); auto.append(saveLabel);
-        auto.append(el('p', 'Настройки общие для всех чатов. Анализ запускается после ответов, когда окно закрыто. Без автосохранения находки ждут проверки. Противоречия и детали, добавленные моделью, всегда остаются на ручную проверку.', 'pc-muted'), el('p', host.automationStatus?.() || 'Выключено', 'pc-muted'), button('Сбросить ошибку автоматизации', () => { host.saveSettings({}); say('Автоматизация продолжится после следующего ответа.'); }));
+        const progress = el('p', '', 'pc-muted');
+        let check = 0;
+        async function refreshProgress() {
+            const version = ++check;
+            if (!auto.parentElement.open) return;
+            progress.textContent = 'Расчёт порога…';
+            try {
+                const message = await host.automationStatus(context);
+                if (version === check && progress.isConnected) progress.textContent = message;
+            } catch (error) { if (version === check) progress.textContent = error.message; }
+        }
+        auto.parentElement.ontoggle = refreshProgress;
+        auto.addEventListener('change', refreshProgress);
+        auto.append(el('p', 'Настройки общие для всех чатов. Анализ запускается после ответов, когда окно закрыто. Каждый непрерывный участок считается отдельно, без буфера. Противоречия и детали модели требуют ручной проверки.', 'pc-muted'), progress, button('Сбросить ошибку автоматизации', () => { host.saveSettings({}); void refreshProgress(); say('Автоматизация продолжится после следующего ответа.'); }));
         if (context) {
             const names = [...new Set([...host.books(), context.book].filter(Boolean))];
             const books = select([['', 'Выберите лорбук'], ...names.map(name => [name, name])], context.book);
@@ -319,6 +357,7 @@ export function createInterface(controller, host, subscribe) {
                 if (preview.sources) {
                     showRangeEdges(automatic, preview.sources);
                     automatic.prepend(el('p', preview.status, 'pc-muted'));
+                    if (preview.progress) automatic.append(el('p', preview.progress, 'pc-muted'));
                 } else automatic.replaceChildren(el('p', preview.status, 'pc-muted'));
             } catch (error) {
                 if (details.isConnected) automatic.replaceChildren(el('p', error.message, 'pc-muted'));
@@ -358,7 +397,7 @@ export function createInterface(controller, host, subscribe) {
             const entryBook = requestedTab === 'entries' && context.book ? await host.readBook(context.book) : null;
             if (!dialog?.open) return;
             if (host.capture().identity !== context.identity || host.capture().book !== context.book || tab !== requestedTab || screen !== 'analysis') return;
-            if (identity !== context.identity) { identity = context.identity; from = 0; to = Math.max(0, context.chat.length - 1); selectedRun = null; selectedSuggestion = null; resultsFilter = 'all'; resultsPage = 0; compressionSelection.clear(); }
+            if (identity !== context.identity) { identity = context.identity; hidden = false; from = 0; to = Math.max(0, context.chat.length - 1); selectedRun = null; selectedSuggestion = null; resultsFilter = 'all'; resultsPage = 0; compressionSelection.clear(); }
             body.replaceChildren();
             const heading = el('div', undefined, 'pc-heading');
             heading.append(el('h2', context.personaName), el('p', `Чат: ${context.chatName}`, 'pc-muted'));
@@ -518,6 +557,7 @@ export function createInterface(controller, host, subscribe) {
         if (current.conflict) detail.append(el('p', 'Есть противоречие. Сравните источники и вручную отредактируйте итоговый текст перед принятием.', 'pc-warning'));
         if (current.evidenceIssue) detail.append(el('p', `Источники не подтверждены. Проверьте дополнение по переписке. Можно сохранить вручную; автосохранение пропустит эту находку. ${current.evidenceIssue}`, 'pc-warning'));
         if (current.modelAuthored) detail.append(el('p', 'Среди источников есть деталь, добавленная моделью. Проверьте, подходит ли она персоне.', 'pc-warning'));
+        if (current.authorReview) detail.append(el('p', 'Источник может относиться к другой персоне. Проверьте авторство перед сохранением.', 'pc-warning'));
         const diff = el('div', undefined, 'pc-diff');
         const before = el('section'); before.append(el('span', 'Сейчас', 'pc-muted'), el('p', current.before ?? 'Новой записи пока нет.', 'pc-before'));
         const text = el('textarea'); text.value = current.content; text.rows = 6; text.readOnly = !editable;
@@ -567,7 +607,7 @@ export function createInterface(controller, host, subscribe) {
             let current = false;
             try { current = sceneSourcesAreCurrent(context.chat, run); } catch { /* Deleted range. */ }
             row.append(el('h3', `№${run.start}–${run.end} · ${run.validationIssues?.length ? 'Есть ошибки источников' : run.suggestions.some(item => item.status === 'pending' && item.keywordIssue) ? 'Есть ошибки ключей' : current ? 'Проанализирован' : 'Источники изменились'}`),
-                el('p', `${new Date(run.date).toLocaleString()} · ${run.connection.model} · ${run.inputTokens} токенов входа (оценка ST)`, 'pc-muted'),
+                el('p', `${new Date(run.date).toLocaleString()} · ${run.connection.model} · ≈${run.inputTokens} токенов входа`, 'pc-muted'),
                 button(`Открыть находки (${run.suggestions.length})`, () => { selectedRun = run.id; selectedSuggestion = null; tab = 'suggestions'; void render(); })); panel.append(row);
         }
     }

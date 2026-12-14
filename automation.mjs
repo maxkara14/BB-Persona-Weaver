@@ -3,7 +3,7 @@ import { AnalysisSourcesChanged } from './controller.mjs';
 
 export class CanonAutomation {
     constructor(controller, host) { this.controller = controller; this.host = host; this.running = false; this.blocked = false; this.status = 'Ожидание ответа'; this.activity = null; }
-    resume() { this.blocked = false; }
+    resume() { this.blocked = false; this.status = 'Ожидание ответа'; }
     notify(event) {
         // Notifications must never change the outcome of analysis or saving.
         try { this.host.notify?.(event); } catch { /* Toast UI is best effort. */ }
@@ -21,7 +21,7 @@ export class CanonAutomation {
         } catch { return { found: run.suggestions.length, saved, unverified: true }; }
     }
     async nextBatch(context, state, config) {
-        if (!context.chat.length) return { largestGap: 0 };
+        if (!context.chat.length) return { largestGap: 0, total: 0, progress: 0 };
         const failedReplyKeys = await this.host.failedReplyKeys?.(context.identity);
         const sources = selectSources(context.chat, 0, context.chat.length - 1, { allowEmpty: true });
         const unavailable = new Set(rangeCoverage(context.chat, sources, state.runs).ids);
@@ -34,15 +34,23 @@ export class CanonAutomation {
         if (config.autoBuffer > 0) {
             for (const { id } of eligible.slice(-config.autoBuffer)) unavailable.add(id);
         }
-        let largestGap = 0;
-        for (const gap of unprocessedRanges(sources, unavailable)) {
-            largestGap = Math.max(largestGap, gap.length);
-            const reached = config.autoTrigger === 'tokens'
-                ? await this.host.countTokens(gap.map(item => item.text).join('\n')) >= config.autoTokens
-                : gap.length >= config.autoMessages;
-            if (reached) return { batch: gap, largestGap };
+        const gaps = unprocessedRanges(sources, unavailable);
+        const total = gaps.reduce((sum, gap) => sum + gap.length, 0);
+        const largestGap = gaps.reduce((max, gap) => Math.max(max, gap.length), 0);
+        const tokens = config.autoTrigger === 'tokens';
+        let progress = 0;
+        for (const gap of gaps) {
+            const size = tokens ? await this.host.countTokens(gap.map(item => item.text).join('\n'), config) : gap.length;
+            progress = Math.max(progress, size);
+            if (size >= (tokens ? config.autoTokens : config.autoMessages)) return { batch: gap, largestGap, total, progress: size };
         }
-        return { largestGap };
+        return { largestGap, total, progress };
+    }
+
+    describeBatch({ batch, total, progress }, config) {
+        if (!total) return 'Пока нет сообщений для автоанализа.';
+        const limit = config.autoTrigger === 'tokens' ? `${config.autoTokens} токенов` : `${config.autoMessages} сообщ.`;
+        return `${batch ? 'Готовый участок' : 'Ожидание порога'} · ${progress} / ${limit}. Всего доступно: ${total} сообщ.`;
     }
 
     batchIsCurrent(context, batch) {
@@ -56,18 +64,19 @@ export class CanonAutomation {
         if (!config.autoEnabled) return { status: 'Автоанализ выключен.' };
         if (this.blocked) return { status: this.status };
         if (this.running || this.controller.busy) return { status: 'Диапазон обновится после текущей операции.' };
-        const { batch, largestGap } = await this.nextBatch(context, state, config);
-        if (!batch) return { status: largestGap ? `Ожидание порога · ${largestGap} сообщ.` : 'Пока нет сообщений для автоанализа.' };
+        const plan = await this.nextBatch(context, state, config);
+        const { batch } = plan;
+        if (!batch) return { status: this.describeBatch(plan, config) };
         const checkSources = () => {
             if (!this.batchIsCurrent(context, batch)) throw new AnalysisSourcesChanged();
         };
         checkSources();
         const { length, inputTokens, budget } = await this.controller.prepareAnalysis(context, batch, config, { fit: true, checkSources });
         if (inputTokens > budget) return { status: 'Сообщения и ответ не помещаются в бюджет контекста.' };
-        return { sources: batch.slice(0, length) };
+        return { sources: batch.slice(0, length), progress: this.describeBatch(plan, config) };
     }
 
-    async tick(renewLease) {
+    async tick(renewLease, isCurrent = () => true) {
         const config = this.host.settings();
         if (!config.autoEnabled || this.blocked) return;
         if (this.running || this.controller.busy || this.host.isGenerating()) return false;
@@ -77,42 +86,48 @@ export class CanonAutomation {
             context = this.host.capture();
             if (!context.chat.length) return;
             const state = await this.controller.state(context);
-            const { batch, largestGap } = await this.nextBatch(context, state, config);
-            if (this.host.capture().identity !== context.identity) return;
+            const plan = await this.nextBatch(context, state, config);
+            const { batch } = plan;
+            if (!isCurrent() || this.host.capture().identity !== context.identity) return;
             this.controller.assertContext(context);
             if (this.host.isGenerating() || this.controller.busy) return false;
-            if (!batch) { this.status = `Ожидание порога · ${largestGap} сообщ.`; return; }
+            if (!batch) { this.status = this.describeBatch(plan, config); return; }
             const start = batch[0].id, end = batch.at(-1).id;
             if (!this.batchIsCurrent(context, batch)) return;
             const result = await this.controller.analyze({
-                start, end, includeHidden: false, config, key: this.host.getKey(),
+                start, end, includeHidden: false, config, key: this.host.getKey(config),
                 onAutomaticRange: async (start, end) => {
                     if (renewLease && !await renewLease()) return false;
-                    if (this.host.isChatGenerating?.()) return false;
+                    if (!isCurrent() || !this.host.settings().autoEnabled || this.host.isChatGenerating?.()) return false;
                     this.status = 'Анализ сцены…';
                     this.activity = { start, end, stage: this.status };
                     this.host.onUpdate?.();
                     this.notify({ type: 'started', start, end });
                 },
             });
+            if (!isCurrent()) return;
             if (result.deferred) return false;
             ({ run } = result);
             if (!run) { this.notify({ type: 'skipped' }); return; }
             if (config.autoSave) {
                 this.activity.stage = 'Сохранение записей…'; this.host.onUpdate?.();
                 for (const suggestion of run.suggestions) {
-                    if (suggestion.evidenceIssue || suggestion.conflict || suggestion.modelAuthored || suggestion.requiresCategoryApproval || suggestion.keywordIssue) continue;
+                    if (!isCurrent()) return;
+                    if (suggestion.evidenceIssue || suggestion.authorReview || suggestion.conflict || suggestion.modelAuthored || suggestion.requiresCategoryApproval || suggestion.keywordIssue) continue;
                     if (!this.host.settings().autoEnabled || !this.host.settings().autoSave) break;
                     if (this.host.capture().identity !== context.identity) break;
                     await this.controller.apply(run.id, suggestion.id, { automatic: true });
                     saved++;
                 }
             }
+            if (!isCurrent()) return;
             const invalid = (run.validationIssues?.length ?? 0) + run.suggestions.filter(item => item.keywordIssue).length;
             this.blocked = Boolean(invalid);
             this.status = invalid ? `Пауза · ошибок проверки: ${invalid}. Проверьте находки и сбросьте ошибку автоматизации.` : `Готово · ${run.suggestions.length} находок`;
-            this.notify({ type: 'completed', ...await this.summary(context, run, saved), ...(invalid ? { invalid } : {}) });
+            const summary = await this.summary(context, run, saved);
+            if (isCurrent()) this.notify({ type: 'completed', ...summary, ...(invalid ? { invalid } : {}) });
         } catch (error) {
+            if (!isCurrent()) return;
             if (error instanceof AnalysisSourcesChanged) {
                 this.status = 'Сообщения изменились · ждём актуальный участок';
                 this.host.onSourcesChanged?.();
@@ -121,7 +136,8 @@ export class CanonAutomation {
             this.blocked = true;
             const message = error instanceof Error ? error.message : 'Не удалось выполнить автоматизацию.';
             this.status = `Остановлено: ${message}`;
-            this.notify({ type: 'failed', error: message, ...await this.summary(context, run, saved) });
+            const summary = await this.summary(context, run, saved);
+            if (isCurrent()) this.notify({ type: 'failed', error: message, ...summary });
         } finally { this.running = false; this.activity = null; this.host.onUpdate?.(); }
     }
 }
