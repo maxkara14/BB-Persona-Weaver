@@ -21,6 +21,16 @@ test('existing name, including case variant, is never overwritten', async () => 
     await assert.rejects(() => createAndBindBook('existing', f.adapter), /уже существует/);
     assert.deepEqual(f.calls, []);
 });
+test('filename byte limit includes the extension and the automatic suffix', async () => {
+    const name = '界'.repeat(83) + 'x';
+    assert.equal(validateBookName(name), name);
+    assert.throws(() => validateBookName(name + 'y'), /250/);
+    const f = fixture();
+    f.adapter.list = async () => [name];
+    await assert.rejects(createAndBindBook(name, f.adapter, { automatic: true }), /250/);
+    assert.deepEqual(f.calls, []);
+});
+
 test('rejects unsafe or empty filenames before network access', () => {
     for (const name of ['', ' ', '../x', 'a/b', 'a\\b', 'CON', 'nul.json', 'book.', 'x'.repeat(121)]) assert.throws(() => validateBookName(name));
     assert.equal(validateBookName('Ая — лорбук'), 'Ая — лорбук');

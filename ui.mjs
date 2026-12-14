@@ -6,6 +6,15 @@ import { historyStatus, resultPage } from './view-state.mjs';
 import { DEFAULT_COMPRESSION_PROMPT } from './compression.mjs';
 import { personaBookName } from './create-book.mjs';
 import { normalizeSpaces } from './unicode.mjs';
+import { journalSize, JOURNAL_LIMIT } from './storage.mjs';
+
+function staleReason(context, run) {
+    if (!sceneSourcesAreCurrent(context.chat, run)) return 'Сообщения этой сцены изменились или были удалены.';
+    if (run.sectionVersion !== 1) return 'Находки созданы до перехода на разделы.';
+    if (run.book !== context.book) return 'Привязан другой лорбук. Можно вернуть прежнюю книгу.';
+    if (run.description !== context.description) return 'Изменилось описание персоны.';
+    return '';
+}
 
 function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -38,7 +47,7 @@ export function createInterface(controller, host, subscribe) {
     let tab = 'suggestions', labelFilter = 'all', from = 0, to = null, hidden = false, identity;
     let screen = 'analysis', advancedOpen = false, bookOpen = false, previewOpen = false;
     let newBookName = '', createOpen = false;
-    let entrySettingsOpen = false;
+    let entrySettingsOpen = false, renderRevision = 0;
     let flushPromise = Promise.resolve();
     const drafts = new Map();
     let resultsFilter = 'all', resultsPage = 0;
@@ -374,6 +383,7 @@ export function createInterface(controller, host, subscribe) {
 
     async function render() {
         if (!dialog?.open) return;
+        const revision = ++renderRevision;
         syncActivity();
         let noChat = false;
         try {
@@ -392,10 +402,15 @@ export function createInterface(controller, host, subscribe) {
                 body.replaceChildren(settingsPanel(context)); body.scrollTop = scroll; syncActivity(); return;
             }
             const state = await controller.state(context);
+            if (revision !== renderRevision || !dialog?.open) return;
             // Keep the complete old screen visible during the asynchronous book read.
             const requestedTab = tab;
-            const entryBook = requestedTab === 'entries' && context.book ? await host.readBook(context.book) : null;
-            if (!dialog?.open) return;
+            let entryBook, bookError;
+            if (requestedTab === 'entries' && context.book) {
+                try { entryBook = await host.readBook(context.book); }
+                catch (error) { bookError = error; }
+            }
+            if (revision !== renderRevision || !dialog?.open) return;
             if (host.capture().identity !== context.identity || host.capture().book !== context.book || tab !== requestedTab || screen !== 'analysis') return;
             if (identity !== context.identity) { identity = context.identity; hidden = false; from = 0; to = Math.max(0, context.chat.length - 1); selectedRun = null; selectedSuggestion = null; resultsFilter = 'all'; resultsPage = 0; compressionSelection.clear(); }
             body.replaceChildren();
@@ -452,23 +467,44 @@ export function createInterface(controller, host, subscribe) {
             scene.append(coverageBar, rangePreview(context, state, sources)); body.append(scene);
             const tabs = el('div', undefined, 'pc-tabs'); tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', 'Разделы Persona Weaver');
             for (const [id, title] of [['suggestions', 'Находки'], ['entries', 'Записи'], ['runs', 'Сцены'], ['history', 'История']]) {
-                const control = button(title, () => { tab = id; void render(); });
+                const control = button(title, async () => {
+                    tab = id;
+                    await render();
+                    if (dialog?.open && tab === id) body.querySelector('[aria-selected=true]')?.focus({ preventScroll: true });
+                });
+                control.tabIndex = tab === id ? 0 : -1;
+                control.setAttribute('aria-controls', 'pc-tab-panel');
+                control.id = 'pc-tab-' + id;
+                control.onkeydown = event => {
+                    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+                    if (!step) return;
+                    event.preventDefault();
+                    const items = [...tabs.children];
+                    items[(items.indexOf(control) + step + items.length) % items.length].click();
+                };
                 control.setAttribute('role', 'tab'); control.setAttribute('aria-selected', String(tab === id)); tabs.append(control);
             }
             body.append(tabs);
             const panel = el('section', undefined, 'pc-panel'); panel.setAttribute('aria-label', 'Содержимое выбранного раздела'); body.append(panel);
+            panel.id = 'pc-tab-panel'; panel.setAttribute('role', 'tabpanel'); panel.setAttribute('aria-labelledby', 'pc-tab-' + tab);
             if (tab === 'suggestions') renderSuggestions(panel, context, state);
             if (tab === 'runs') renderRuns(panel, context, state);
-            if (tab === 'history') renderHistory(panel, state);
+            if (tab === 'history') renderHistory(panel, state, context);
             if (tab === 'entries') {
                 if (!context.book) panel.append(el('p', 'Сначала привяжите лорбук к персоне.'));
+                else if (bookError) {
+                    panel.append(el('p', bookError.message, 'pc-warning'), button('Проверить привязку', () => showSettings(true)));
+                }
                 else renderEntries(panel, context, entryBook, state);
             }
             body.scrollTop = scroll;
             syncActivity();
         } catch (error) {
+            if (revision !== renderRevision || !dialog?.open) return;
             say(error.message, true);
-            if (body && (noChat || !body.childElementCount)) {
+            if (!noChat && !drafts.size) {
+                body.replaceChildren(el('p', 'Не удалось загрузить данные Weaver. ' + error.message, 'pc-warning'), button('Повторить загрузку', () => void render()));
+            } else if (noChat) {
                 const empty = el('div', undefined, 'pc-empty');
                 empty.append(el('strong', 'Откройте чат и выберите персону'), el('p', 'Подключение можно настроить заранее.'));
                 body.replaceChildren(empty, button('Настройки подключения', () => showSettings()));
@@ -480,7 +516,7 @@ export function createInterface(controller, host, subscribe) {
         const filter = select([['all', 'Все'], ['findings', 'С находками'], ['pending', 'Ожидают решения']], resultsFilter);
         filter.onchange = () => { resultsFilter = filter.value; resultsPage = 0; selectedRun = null; selectedSuggestion = null; void render(); };
         panel.append(field('Показать результаты', filter));
-        const result = resultPage(state.runs, resultsFilter, resultsPage, run => sceneSourcesAreCurrent(context.chat, run));
+        const result = resultPage(state.runs, resultsFilter, resultsPage, run => !staleReason(context, run));
         resultsPage = result.page;
         const nav = el('div', undefined, 'pc-actions'); nav.setAttribute('aria-label', 'Страницы результатов');
         nav.append(el('span', `Результатов: ${result.total} · ${result.page + 1}/${result.pages}`, 'pc-muted'));
@@ -502,11 +538,11 @@ export function createInterface(controller, host, subscribe) {
         const visible = resultControls(panel, state, context);
         if (!visible.length) { panel.append(el('p', 'Нет результатов для выбранного фильтра.', 'pc-empty')); return; }
         const run = visible.find(item => item.id === selectedRun) ?? visible[0]; selectedRun = run.id;
-        const currentRuns = new Set(visible.filter(item => sceneSourcesAreCurrent(context.chat, item)));
+        const currentRuns = new Set(visible.filter(item => !staleReason(context, item)));
         const stale = !currentRuns.has(run);
         const picker = select(visible.map(item => [item.id, `№${item.start}–${item.end} · ${new Date(item.date).toLocaleString()} · ${item.suggestions.length} находок${currentRuns.has(item) ? '' : ' · Устарел'}`]), run.id);
         picker.onchange = () => { selectedRun = picker.value; selectedSuggestion = null; void render(); }; panel.append(field('Результат анализа', picker));
-        if (stale) panel.append(el('p', 'Устаревший результат. Сообщения этой сцены изменились или были удалены. Для новых находок повторите анализ актуальной сцены.', 'pc-warning'));
+        if (stale) panel.append(el('p', 'Устаревший результат. ' + staleReason(context, run) + ' Для новых находок повторите анализ актуальной сцены.', 'pc-warning'));
         if (run.validationIssues?.length) {
             const issues = el('details', undefined, 'pc-warning pc-validation-issues'); issues.open = true;
             issues.append(el('summary', `Не прошли проверку источников: ${run.validationIssues.length}`),
@@ -558,6 +594,7 @@ export function createInterface(controller, host, subscribe) {
         if (current.evidenceIssue) detail.append(el('p', `Источники не подтверждены. Проверьте дополнение по переписке. Можно сохранить вручную; автосохранение пропустит эту находку. ${current.evidenceIssue}`, 'pc-warning'));
         if (current.modelAuthored) detail.append(el('p', 'Среди источников есть деталь, добавленная моделью. Проверьте, подходит ли она персоне.', 'pc-warning'));
         if (current.authorReview) detail.append(el('p', 'Источник может относиться к другой персоне. Проверьте авторство перед сохранением.', 'pc-warning'));
+        if (current.templateReview) detail.append(el('p', 'Новый макрос в тексте или ключах. SillyTavern может подставить другое значение при активации. Проверьте вручную.', 'pc-warning'));
         const diff = el('div', undefined, 'pc-diff');
         const before = el('section'); before.append(el('span', 'Сейчас', 'pc-muted'), el('p', current.before ?? 'Новой записи пока нет.', 'pc-before'));
         const text = el('textarea'); text.value = current.content; text.rows = 6; text.readOnly = !editable;
@@ -605,30 +642,51 @@ export function createInterface(controller, host, subscribe) {
         for (const run of visible) {
             const row = el('section', undefined, 'pc-record');
             let current = false;
-            try { current = sceneSourcesAreCurrent(context.chat, run); } catch { /* Deleted range. */ }
-            row.append(el('h3', `№${run.start}–${run.end} · ${run.validationIssues?.length ? 'Есть ошибки источников' : run.suggestions.some(item => item.status === 'pending' && item.keywordIssue) ? 'Есть ошибки ключей' : current ? 'Проанализирован' : 'Источники изменились'}`),
+            try { current = !staleReason(context, run); } catch { /* Deleted range. */ }
+            row.append(el('h3', `№${run.start}–${run.end} · ${run.validationIssues?.length ? 'Есть ошибки источников' : run.suggestions.some(item => item.status === 'pending' && item.keywordIssue) ? 'Есть ошибки ключей' : current ? 'Проанализирован' : 'Устаревший результат'}`),
                 el('p', `${new Date(run.date).toLocaleString()} · ${run.connection.model} · ≈${run.inputTokens} токенов входа`, 'pc-muted'),
                 button(`Открыть находки (${run.suggestions.length})`, () => { selectedRun = run.id; selectedSuggestion = null; tab = 'suggestions'; void render(); })); panel.append(row);
         }
     }
 
-    function renderHistory(panel, state) {
+    function downloadJson(data, filename) {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+        const link = el('a'); link.href = url; link.download = filename; link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function renderHistory(panel, state, context) {
+        const unsaved = controller.unsaved.get(context.identity);
+        if (unsaved) {
+            panel.append(el('p', 'Последний результат не записан в журнал. Файл содержит личные данные и не предназначен для импорта.', 'pc-warning'),
+                button('Скачать несохранённый результат', () => {
+                    downloadJson(unsaved, 'persona-weaver-unsaved.json');
+                    say('Проверьте файл. Затем подтвердите сохранение копии в «Истории».');
+                }),
+                button('Копия сохранена', () => {
+                    if (controller.unsaved.get(context.identity) !== unsaved || !confirm('Убрать временную копию из этой вкладки и разрешить новые запросы? Убедитесь, что файл сохранён.')) return;
+                    controller.unsaved.delete(context.identity);
+                    void render();
+                }));
+        }
+        const size = journalSize(state);
+        panel.append(el('p', `Журнал заполнен на ${(100 * size / JOURNAL_LIMIT).toFixed(1)}%. Экспорт содержит тексты чата и не освобождает место.`, size > JOURNAL_LIMIT * 0.9 ? 'pc-warning' : 'pc-muted'));
         if (!state.history.length) panel.append(el('p', 'Изменений лорбука пока нет.', 'pc-empty'));
         for (const item of [...state.history].reverse()) {
             const row = el('section', undefined, 'pc-record');
             row.append(el('h3', `${item.after?.comment ?? item.before?.comment ?? 'Запись'} · ${historyStatus(item)}`),
                 el('p', `${new Date(item.date).toLocaleString()} · ${item.book} · ${{ apply: 'Правка', compress: 'Сжатие', undo: 'Откат', label: 'Метка' }[item.kind]}`, 'pc-muted'));
             const versions = el('details'); versions.append(el('summary', 'Посмотреть сохранённые версии'));
-            versions.append(el('pre', JSON.stringify({ before: item.before, after: item.after }, null, 2))); row.append(versions);
+            versions.ontoggle = () => {
+                if (versions.open && !versions.querySelector('pre')) versions.append(el('pre', JSON.stringify({ before: item.before, after: item.after }, null, 2)));
+            };
+            row.append(versions);
             if (item.status === 'prepared') row.append(button('Проверить / повторить незавершённую запись', () => void act(() => controller.recover(item.id), 'Состояние операции проверено.')));
             if (item.status === 'applied' && !item.undoOf) row.append(button(item.before === null ? 'Удалить созданную запись' : 'Восстановить предыдущую версию', () => {
                 if (confirm(item.before === null ? 'Удалить запись, созданную этой операцией? Если её меняли позднее, удаление будет заблокировано.' : 'Восстановить предыдущую версию? Более поздние изменения не будут затёрты.')) void act(() => controller.undo(item.id), 'Операция отменена.');
             })); panel.append(row);
         }
-        const download = button('Экспортировать журнал этого чата', () => {
-            const url = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
-            const link = el('a'); link.href = url; link.download = 'persona-canon-journal.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }); panel.append(download);
+        panel.append(button('Экспортировать журнал этого чата', () => downloadJson(state, 'persona-canon-journal.json')));
     }
 
     function renderEntries(panel, context, book, state) {
@@ -705,6 +763,10 @@ export function createInterface(controller, host, subscribe) {
         activityText = el('span'); activityRow.append(spinner, activityText);
         cancelControl = button('Остановить', () => controller.cancel()); cancelControl.setAttribute('aria-label', 'Отменить запрос'); cancelControl.classList.add('pc-stop'); cancelControl.hidden = true; bar.append(cancelControl);
         dialog.append(bar, activityRow, body, status); dialog.addEventListener('cancel', event => { event.preventDefault(); void close(); });
-        document.body.append(dialog); dialog.showModal(); await render();
+        document.body.append(dialog); dialog.showModal();
+        // The shell stays dark even when a light ST theme supplies dark text.
+        const rgb = getComputedStyle(dialog).color.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (rgb && 0.2126 * rgb[1] + 0.7152 * rgb[2] + 0.0722 * rgb[3] < 160) dialog.classList.add('pc-light-theme');
+        await render();
     };
 }

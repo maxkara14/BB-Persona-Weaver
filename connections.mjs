@@ -1,3 +1,30 @@
+// The host tokenizer and generateRawData do not accept a per-request signal.
+// Consume late settlements without letting them resume the caller.
+export function waitForResult(promise, signal) {
+    if (!signal) return promise;
+    return new Promise((resolve, reject) => {
+        const cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+        if (signal.aborted) cancel();
+        Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+    });
+}
+
+export function watchConnection(host, config) {
+    const snapshot = () => {
+        const info = safeConnection(config, host);
+        const profile = config.mode === 'profile' ? host.profiles().find(item => item.id === config.profileId) : null;
+        const route = profile ? [profile.api, profile['api-url'], profile.proxy, profile['secret-id'], profile.preset, profile.instruct]
+            : config.mode === 'current' ? host.currentRoute?.() : config.url;
+        return { info, signature: JSON.stringify([info.model, route]) };
+    };
+    const initial = snapshot();
+    return () => {
+        if (snapshot().signature !== initial.signature) throw new Error('Подключение изменилось. Проверьте модель и повторите запрос.');
+        return initial.info;
+    };
+}
+
 export function assertCompletionAllowed(data) {
     const choice = data?.choices?.[0];
     if (choice?.message?.refusal || ['content_filter', 'refusal'].includes(choice?.finish_reason) || data?.stop_reason === 'refusal') {
@@ -71,11 +98,11 @@ export async function requestAnalysis(host, config, key, prompt, controller) {
             result = data?.choices?.[0]?.message?.content;
         } else if (config.mode === 'profile') {
             if (!host.profiles().some(item => item.id === config.profileId)) throw new Error('Выбранный профиль недоступен. Обновите список профилей.');
-            try { result = await host.profileRequest(config.profileId, prompt, config.maxTokens, signal); }
+            try { result = await waitForResult(host.profileRequest(config.profileId, prompt, config.maxTokens, signal), signal); }
             catch (error) { signal.throwIfAborted(); if (['PERSONA_REFUSAL', 'PERSONA_TRUNCATED'].includes(error?.code)) throw error; throw new Error('Ошибка выбранного профиля. Проверьте его подключение и модель.'); }
         } else {
-            try { result = await host.currentRequest(prompt, config.maxTokens, signal); }
-            catch (error) { signal.throwIfAborted(); if (['PERSONA_REFUSAL', 'PERSONA_TRUNCATED'].includes(error?.code)) throw error; throw new Error('Ошибка текущего подключения. Проверьте соединение SillyTavern.'); }
+            try { result = await waitForResult(host.currentRequest(prompt, config.maxTokens, signal), signal); }
+            catch (error) { signal.throwIfAborted(); if (['PERSONA_REFUSAL', 'PERSONA_TRUNCATED', 'PERSONA_RAW_BUSY'].includes(error?.code)) throw error; throw new Error('Ошибка текущего подключения. Проверьте соединение SillyTavern.'); }
         }
         signal.throwIfAborted();
         const text = typeof result === 'string' ? result : result?.content;

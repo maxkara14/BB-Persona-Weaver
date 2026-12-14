@@ -223,7 +223,8 @@ export function nextRangeForAnalysis(chat, runs, includeHidden) {
 }
 
 function sourceVersion(source) {
-    return JSON.stringify([source.text, source.name, source.author, source.swipe, source.hidden]);
+    // A JSON array has an unambiguous end. Keep the long message out of JSON escaping.
+    return JSON.stringify([source.name, source.author, source.swipe, source.hidden]) + source.text;
 }
 
 function indexUnique(index, key, id) {
@@ -242,7 +243,7 @@ export function rangeCoverage(chat, sources, runs) {
         const anchor = messageAnchor(chat[source.id]);
         indexUnique(versions, version, source.id);
         if (anchor === null) continue;
-        indexUnique(anchoredVersions, JSON.stringify([anchor, version]), source.id);
+        indexUnique(anchoredVersions, JSON.stringify([anchor]) + version, source.id);
         indexUnique(anchors, JSON.stringify([anchor, source.author]), source.id);
     }
     for (const run of runs) {
@@ -256,7 +257,7 @@ export function rangeCoverage(chat, sources, runs) {
             const anchor = run.sourceAnchors?.[old.id] ?? null;
             const version = sourceVersion(old);
             // Legacy runs lack a stable ID. A match at a different index could be a new identical message.
-            let id = anchor === null ? versions.get(version) : anchoredVersions.get(JSON.stringify([anchor, version]));
+            let id = anchor === null ? versions.get(version) : anchoredVersions.get(JSON.stringify([anchor]) + version);
             if (anchor === null && id != null && id !== old.id) id = undefined;
             if (id === null || (id !== undefined && anchor === null && legacyVersions.get(version) === null)) {
                 // Identical messages without distinct timestamps can only be credited at their original positions.

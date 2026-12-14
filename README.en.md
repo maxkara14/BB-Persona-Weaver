@@ -162,7 +162,11 @@ Manual analysis also shows a completion notification with the number of findings
 
 Automation shows Persona Weaver toast notifications when analysis starts and finishes, including confirmed saved entries and suggestions awaiting review. An empty successful result is also reported.
 
-During manual and automatic analysis, the window shows a spinner, the message range and the current stage. Closing and reopening the window keeps the request running. **«Остановить»** cancels the request explicitly; switching chats or personas still cancels analysis for the previous context.
+During manual and automatic analysis, the window shows a spinner, the message range and the current stage. Closing the window keeps the request running. **«Остановить»**, switching chats or changing personas stops Weaver from waiting. Weaver discards any late response.
+
+SillyTavern's current connection lacks per-request cancellation. Weaver leaves other generations alone. Until the previous request settles, Weaver cannot reuse the current connection, even after a timeout. The provider may still charge for the request. You can select a profile or a separate API.
+
+**«История»** shows journal usage against a limit of 10 million UTF-16 code units in JSON. Exports contain private data, do not free space and cannot be imported back. If saving completed analysis or compression results fails, download the result **before reloading the page**. Check the file and select **«Копия сохранена»** to allow further analysis and compression in this context.
 
 Partial failures distinguish uncertain operations from confirmed saves and direct you to History. Error notifications stay visible until dismissed. Waiting below the threshold and already processed scenes remain quiet. Roleplay excerpts are not included in notifications.
 

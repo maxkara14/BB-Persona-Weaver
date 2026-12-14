@@ -11,12 +11,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const assets = join(root, 'docs/assets');
 const shots = join(assets, 'screens');
 await mkdir(shots, { recursive: true });
-const fixture = await readFile(join(root, 'tests/browser.mjs'), 'utf8');
-const boundary = fixture.indexOf('try {\n    const page =');
-if (boundary < 0) throw new Error('Browser fixture entry point changed. Review promo generator.');
-const bootstrap = fixture.slice(0, boundary).replace(/const root = fileURLToPath\([^\n]+/, `const root = ${JSON.stringify(root)};`)
-    + '\nexport { server, browser }; export function setBook(value) { book = value; }';
-const { server, browser, setBook } = await import('data:text/javascript;base64,' + Buffer.from(bootstrap).toString('base64'));
+const { server, browser, setBook } = await import('../../tests/browser.mjs?fixture');
 const manifest = JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8'));
 const images = {};
 const origins = [{ kind: 'chat', context: JSON.stringify(['aya.png', 'character', 'npc.png', 'demo']), chatName: 'Дорога к перевалу', date: '2026-11-06T09:00:00Z', id: 'demo' }];

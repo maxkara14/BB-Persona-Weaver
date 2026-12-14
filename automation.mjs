@@ -1,5 +1,6 @@
 import { canRestore, rangeCoverage, replyGenerationKey, selectSources, unprocessedRanges } from './core.mjs';
 import { AnalysisSourcesChanged } from './controller.mjs';
+import { watchConnection } from './connections.mjs';
 
 export class CanonAutomation {
     constructor(controller, host) { this.controller = controller; this.host = host; this.running = false; this.blocked = false; this.status = 'Ожидание ответа'; this.activity = null; }
@@ -85,6 +86,7 @@ export class CanonAutomation {
         try {
             context = this.host.capture();
             if (!context.chat.length) return;
+            const checkConnection = watchConnection(this.controller.host ?? this.host, config);
             const state = await this.controller.state(context);
             const plan = await this.nextBatch(context, state, config);
             const { batch } = plan;
@@ -95,7 +97,7 @@ export class CanonAutomation {
             const start = batch[0].id, end = batch.at(-1).id;
             if (!this.batchIsCurrent(context, batch)) return;
             const result = await this.controller.analyze({
-                start, end, includeHidden: false, config, key: this.host.getKey(config),
+                start, end, includeHidden: false, config, key: this.host.getKey(config), checkConnection,
                 onAutomaticRange: async (start, end) => {
                     if (renewLease && !await renewLease()) return false;
                     if (!isCurrent() || !this.host.settings().autoEnabled || this.host.isChatGenerating?.()) return false;
@@ -113,7 +115,7 @@ export class CanonAutomation {
                 this.activity.stage = 'Сохранение записей…'; this.host.onUpdate?.();
                 for (const suggestion of run.suggestions) {
                     if (!isCurrent()) return;
-                    if (suggestion.evidenceIssue || suggestion.authorReview || suggestion.conflict || suggestion.modelAuthored || suggestion.requiresCategoryApproval || suggestion.keywordIssue) continue;
+                    if (suggestion.evidenceIssue || suggestion.authorReview || suggestion.templateReview || suggestion.conflict || suggestion.modelAuthored || suggestion.requiresCategoryApproval || suggestion.keywordIssue) continue;
                     if (!this.host.settings().autoEnabled || !this.host.settings().autoSave) break;
                     if (this.host.capture().identity !== context.identity) break;
                     await this.controller.apply(run.id, suggestion.id, { automatic: true });

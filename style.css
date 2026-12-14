@@ -12,6 +12,12 @@
     margin: auto; padding: 0; box-shadow: 0 24px 80px #0006; backdrop-filter: blur(18px);
     font: 13px/1.5 system-ui, sans-serif; text-align: left; box-sizing: border-box; overflow-wrap: anywhere;
 }
+#persona-canon-dialog.pc-light-theme {
+    --pc-bg: #1b2029;
+    --pc-text: #e1e4eb;
+    --pc-accent: #b6d5f7;
+    --pc-muted: #b7c0ce;
+}
 #persona-canon-dialog::backdrop { background: #05070bbf; backdrop-filter: blur(4px); }
 #persona-canon-dialog[open] { display: flex; flex-direction: column; }
 #persona-canon-dialog * { box-sizing: border-box; }

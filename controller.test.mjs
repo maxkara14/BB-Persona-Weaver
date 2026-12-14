@@ -624,6 +624,77 @@ test('all three connection modes dispatch explicitly and never fall back to curr
     assert.equal(f.calls, 1);
 });
 
+test('preparation and raw generation stop waiting even when the host ignores abort', async () => {
+    for (const stage of ['readBook', 'countTokens', 'currentRequest']) {
+        const f = fixture();
+        let finish;
+        f.host[stage] = () => new Promise(resolve => {
+            finish = resolve;
+            f.controller.cancel();
+        });
+        await assert.rejects(f.analyze(), /отменён/);
+        assert.equal(f.controller.busy, false);
+        finish('{"status":"no_changes","reason":"late","suggestions":[]}');
+        await Promise.resolve();
+        assert.equal(f.states.size, 0);
+    }
+    const f = fixture();
+    f.host.countTokens = () => new Promise(() => {});
+    await assert.rejects(f.analyze({ config: { ...config, timeout: 0.01 } }), /время ожидания/);
+    assert.equal(f.calls, 0);
+});
+
+test('routing is pinned before tokenization and a profile cannot silently change endpoint', async () => {
+    for (const mode of ['current', 'profile']) {
+        const f = fixture();
+        let destination = 'a';
+        f.host.currentRoute = () => [destination];
+        f.host.profiles = () => [{ id: 'p', model: 'same', 'api-url': destination }];
+        f.host.countTokens = async () => { destination = 'b'; return 10; };
+        await assert.rejects(f.analyze({ config: { ...config, mode, profileId: 'p' } }), /Подключение изменилось/);
+        assert.equal(f.calls, 0);
+    }
+});
+
+test('failed journal append retains a local export without repeating generation or crediting coverage', async () => {
+    const f = fixture();
+    f.host.appendRun = async () => { throw new Error('quota'); };
+    await assert.rejects(f.analyze(), /скачивания/);
+    assert.equal(f.controller.unsaved.get('chat-a').run.suggestions.length, 1);
+    assert.equal((await f.controller.inspect(0, 0, false)).covered, 0);
+    await assert.rejects(f.analyze(), /скачайте/);
+    assert.equal(f.calls, 1);
+    assert.equal(f.writes, 0);
+});
+
+test('near-full journals stop before sending and inactive contexts are evicted', async () => {
+    const f = fixture();
+    f.states.set('chat-a', { runs: [], history: [{ before: { content: 'a'.repeat(9999700) } }] });
+    await assert.rejects(f.analyze(), /мало места/);
+    assert.equal(f.calls, 0);
+    for (let id = 0; id < 200; id++) await f.controller.state({ identity: String(id) });
+    assert.equal(f.controller.states.size, 5);
+    await assert.rejects(f.analyze(), /мало места/);
+});
+
+test('new templates stay in review, inherited macros and literal commas survive a section update', async () => {
+    const f = fixture();
+    f.answer = { suggestions: [{ target: null, category: 'skills', title: 'Навыки', content: '{{user}} умеет шить.', reason: 'Есть источник.', conflict: false, evidence: [{ sourceId: '0:1' }] }] };
+    const auto = new CanonAutomation(f.controller, { ...f.host, settings: () => ({ ...config, autoEnabled: true, autoMessages: 1, autoSave: true }),
+        isGenerating: () => false, getKey: () => '' });
+    await auto.tick();
+    const [run] = (await f.controller.state(f.context)).runs;
+    assert.equal(run.suggestions[0].templateReview, true);
+    assert.equal(f.writes, 0);
+    await f.controller.apply(run.id, run.suggestions[0].id);
+    const entry = f.book.entries[100];
+    entry.key.unshift('Doe, Jane');
+    f.answer = { suggestions: [{ target: '100', category: 'skills', title: 'Навыки', content: '{{user}} умеет шить и вязать.', reason: 'Источник.', conflict: false, evidence: [{ sourceId: '0:1' }] }] };
+    const { run: update } = await f.analyze({ force: true });
+    await f.controller.apply(update.id, update.suggestions[0].id, { automatic: true });
+    assert.deepEqual(f.book.entries[100].key, ['Doe, Jane', ...regexKeys]);
+});
+
 test('timeout aborts transport and does not persist a run', async () => {
     const f = fixture();
     f.host.profileRequest = async (id, prompt, max, signal) => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));

@@ -24,6 +24,12 @@ test('invalid, missing, global or empty-matching generated regex keys are reject
     for (const pair of [[], ['plain', en], ['/[/iu', en], ['/a/giu', en], ['/a*/iu', en], ['/a/i', en]]) assert.throws(() => validateGeneratedKeys(pair));
     assert.throws(() => parseKeys('/unclosed'));
 });
+test('editing default instructions does not append duplicate selection or section rules', () => {
+    const system = custom => analysisPrompt({ personaName: 'A' }, [], [], custom)[0].content;
+    assert.equal(system(defaultPrompt() + '!').length, system('').length + 1);
+    assert.equal(system('custom').split('Mandatory section structure:').length, 2);
+});
+
 test('default instructions are English, persona-language output and bilingual regex are explicit', () => {
     assert.ok(defaultPrompt().startsWith('You edit'));
     const prompt = analysisPrompt({ personaName: 'Aya', description: 'Ая — русское описание.' }, [], []);

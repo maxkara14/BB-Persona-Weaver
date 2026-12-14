@@ -1,6 +1,21 @@
 import { createId } from './ids.mjs';
 
 const DB_NAME = 'persona-canon-v1';
+export const JOURNAL_LIMIT = 10000000;
+const journalSizes = new WeakMap();
+
+// Only cache the immutable snapshots returned by loadState.
+export function journalSize(snapshot) {
+    if (!journalSizes.has(snapshot)) journalSizes.set(snapshot, JSON.stringify(snapshot).length);
+    return journalSizes.get(snapshot);
+}
+
+export function checkJournalRoom(snapshot, minimum) {
+    // Leave room for status updates near the limit.
+    if (journalSize(snapshot) + JSON.stringify(minimum).length + 1024 > JOURNAL_LIMIT) {
+        throw new Error('В журнале мало места для результата. Запрос не отправлен. Экспортируйте журнал в «Истории».');
+    }
+}
 // Plain HTTP can lack Web Locks. Cover the maximum 10-minute model timeout with room for preparation.
 const LOCK_LEASE_MS = 15 * 60 * 1000;
 let database;
@@ -49,7 +64,7 @@ async function updateState(identity, update) {
                 if (updated === null) return;
                 const next = { ...updated, revision: (current.revision ?? 0) + 1 };
                 // Check the merged journal before committing anything.
-                if (JSON.stringify(next).length > 10000000) throw new Error('Журнал превысил 10 млн символов. Сохранение остановлено; данные не удалены.');
+                if (JSON.stringify(next).length > JOURNAL_LIMIT) throw new Error('Журнал превысил 10 млн символов. Сохранение остановлено; данные не удалены.');
                 records.put(next, identity);
                 changed = true;
             } catch (error) {

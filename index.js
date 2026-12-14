@@ -4,7 +4,8 @@ import { user_avatar, getOrCreatePersonaDescriptor, setPersonaDescription } from
 import { power_user } from '../../../power-user.js';
 import { getCurrentUserHandle } from '../../../user.js';
 import { getChatCompletionModel } from '../../../openai.js';
-import { getTextGenModel } from '../../../textgen-settings.js';
+import { getTextGenModel, getTextGenServer } from '../../../textgen-settings.js';
+import { kai_settings } from '../../../kai-settings.js';
 import { getStringHash } from '../../../utils.js';
 import { ConnectionManagerRequestService } from '../../shared.js';
 import { createWorldInfoEntry, reloadEditor, updateWorldInfoList, world_names, worldInfoCache } from '../../../world-info.js';
@@ -66,8 +67,8 @@ function capture() {
 const bookSnapshots = new WeakMap();
 const normalizedBookName = name => name.normalize('NFC').toLowerCase();
 
-async function bookListing() {
-    const listing = await fetch('/api/worldinfo/list', { method: 'POST', cache: 'no-store', headers: getContext().getRequestHeaders() });
+async function bookListing(signal = AbortSignal.timeout(settings().timeout * 1000)) {
+    const listing = await fetch('/api/worldinfo/list', { method: 'POST', signal, cache: 'no-store', headers: getContext().getRequestHeaders() });
     if (!listing.ok) throw new Error('Не удалось проверить наличие лорбука.');
     const books = await listing.json();
     if (!Array.isArray(books) || !books.every(book => typeof book?.file_id === 'string')) throw new Error('Некорректный список лорбуков.');
@@ -78,11 +79,11 @@ async function listBookNames() {
     return (await bookListing()).names;
 }
 
-async function readBook(name, { forWrite = false } = {}) {
+async function readBook(name, { forWrite = false, signal = AbortSignal.timeout(settings().timeout * 1000) } = {}) {
     // Stock /get also returns an empty book for a missing file.
-    const { names, conditional } = await bookListing();
+    const { names, conditional } = await bookListing(signal);
     if (!names.includes(name)) throw new Error('Лорбук не найден. Возможно, он удалён или переименован. Обновите привязку.');
-    const response = await fetch('/api/worldinfo/get', { method: 'POST', cache: 'no-store',
+    const response = await fetch('/api/worldinfo/get', { method: 'POST', signal, cache: 'no-store',
         headers: getContext().getRequestHeaders(), body: JSON.stringify({ name }) });
     if (!response.ok) throw new Error(`Не удалось прочитать лорбук: HTTP ${response.status}.`);
     const data = await response.json();
@@ -144,6 +145,8 @@ async function createBookFor(context, name, automatic = false) {
         assertCurrent,
         write: (name, book) => withBookWriteLock(name, () => writeBook(name, book, { create: true, assertCurrent })),
         async bind(name) {
+            if (!(await listBookNames()).includes(name)) throw new Error('Сервер не подтвердил имя созданной книги. Проверьте список лорбуков.');
+            assertCurrent();
             getOrCreatePersonaDescriptor().lorebook = name;
             power_user.persona_description_lorebook = name;
             setPersonaDescription(); saveSettingsDebounced();
@@ -158,6 +161,7 @@ const journalKey = identity => JSON.stringify([getCurrentUserHandle(), identity]
 // Keep failure markers separate so recording a stopped stream cannot conflict with a journal edit.
 const failureLogKey = identity => JSON.stringify([getCurrentUserHandle(), identity, 'failed-replies']);
 
+let rawPending = false;
 const host = {
     capture, readBook, writeBook, withBookWriteLock,
     notify: event => showAutomationNotice(event, globalThis.toastr, getKey()),
@@ -172,6 +176,14 @@ const host = {
     currentModel() {
         const ctx = getContext();
         return ctx.mainApi === 'openai' ? getChatCompletionModel() : ctx.mainApi === 'textgenerationwebui' ? getTextGenModel() : ctx.mainApi;
+    },
+    currentRoute() {
+        const ctx = getContext();
+        const chat = ctx.chatCompletionSettings;
+        if (ctx.mainApi === 'openai') return [ctx.mainApi, chat?.chat_completion_source, chat?.custom_url, chat?.reverse_proxy];
+        if (ctx.mainApi === 'textgenerationwebui') return [ctx.mainApi, ctx.textCompletionSettings?.type, getTextGenServer()];
+        if (ctx.mainApi === 'kobold') return [ctx.mainApi, kai_settings.api_server];
+        return [ctx.mainApi, ctx.onlineStatus];
     },
     countTokens(text, config = settings()) {
         if (config.mode !== 'current' && !(config.allowHostTokenizer && settings().allowHostTokenizer)) return guesstimate(text);
@@ -193,8 +205,8 @@ const host = {
         if (isGenerating()) throw new Error('Дождитесь ответа основного чата.');
         if (ctx.onlineStatus === 'no_connection') throw new Error('Нет подключения.');
         const api = ctx.mainApi;
-        const cancel = () => { if (!isGenerating()) void eventSource.emit(event_types.GENERATION_STOPPED); };
-        signal.addEventListener('abort', cancel, { once: true });
+        if (rawPending) throw Object.assign(new Error('Предыдущий запрос ST ещё завершается. Дождитесь его окончания или выберите другое подключение.'), { code: 'PERSONA_RAW_BUSY' });
+        rawPending = true;
         try {
             signal.throwIfAborted();
             // Raw generation expands ST macros. Literal story macros must stay data.
@@ -205,7 +217,7 @@ const host = {
             let content = ctx.extractMessageFromData(data, api);
             if (ctx.powerUserSettings.reasoning?.auto_parse) content = ctx.parseReasoningFromString(content)?.content ?? content;
             return content;
-        } finally { signal.removeEventListener('abort', cancel); }
+        } finally { rawPending = false; }
     },
 };
 

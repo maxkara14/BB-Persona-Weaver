@@ -26,13 +26,14 @@ const answer = { suggestions: [{ target: null, category: 'skills', title: 'На�
     evidence: [{ messageId: 0, quote: 'Мать научила меня зашивать раны.' }] }] };
 const modules = {
     '/scripts/tokenizers.js': 'export const guesstimate = text => Math.ceil(new TextEncoder().encode(text).length / 3.35);',
+    '/scripts/kai-settings.js': 'export const kai_settings = {};',
     '/scripts/extensions.js': 'export const getContext = () => window.fixture.ctx;',
     '/script.js': 'export const eventSource=window.fixture.events; export const event_types=window.fixture.types; export const isGenerating=()=>Boolean(window.fixture.generating); export let streamingProcessor=null; window.fixture.setStreamingProcessor=value=>{streamingProcessor=value;}; export const saveSettingsDebounced=()=>localStorage.setItem("fixtureSettings",JSON.stringify(window.fixture.ctx.extensionSettings));',
     '/scripts/personas.js': 'export let user_avatar="aya.png"; export const getOrCreatePersonaDescriptor=()=>window.fixture.power.persona_descriptions[user_avatar]; export function setPersonaDescription(){}',
     '/scripts/power-user.js': 'export const power_user=window.fixture.power;',
     '/scripts/user.js': 'export const getCurrentUserHandle=()=>"fixture-account";',
     '/scripts/openai.js': 'export const getChatCompletionModel=()=>"fixture-current";',
-    '/scripts/textgen-settings.js': 'export const getTextGenModel=()=>"fixture-text-current";',
+    '/scripts/textgen-settings.js': 'export const getTextGenModel=()=>"fixture-text-current"; export const getTextGenServer=()=>"fixture-server";',
     '/scripts/utils.js': 'export const getStringHash=value=>Array.from(value).reduce((hash,char)=>((hash*31)+char.codePointAt(0))>>>0,0);',
     '/scripts/extensions/shared.js': 'export class ConnectionManagerRequestService { static getSupportedProfiles(){return window.fixture.profiles} static getProfile(id){return window.fixture.profiles.find(profile=>profile.id===id);} static validateProfile(profile){return {selected:profile.api || "textgenerationwebui"};} static constructPrompt(messages,id){return id==="text"?JSON.stringify(messages):messages} static async sendRequest(id,prompt,max,options){ if(id==="text"&&typeof prompt!=="string")throw Error("bad text prompt"); window.fixture.profileCalls++; window.fixture.lastProfilePrompt=prompt; const choice={message:{content:JSON.stringify(window.fixture.answer)},...window.fixture.profileChoice}; return options.extractData ? {content:choice.message.content} : {choices:[choice]}; }}',
     '/scripts/world-info.js': 'export const world_names=["Канон"]; export const worldInfoCache=new Map(); export const updateWorldInfoList=async()=>{}; export const reloadEditor=()=>{}; export function createWorldInfoEntry(name,data){const uid=Math.max(-1,...Object.keys(data.entries).map(Number))+1; return data.entries[uid]={uid,key:[],keysecondary:[],content:"",comment:"",constant:false,disable:false,order:100,position:0,probability:100};}',
@@ -110,14 +111,18 @@ const finishReply = page => page.evaluate(async () => {
     fixture.generating = false;
     await events.emit(types.GENERATION_ENDED, ctx.chat.length);
 });
-try {
+export { browser, server };
+export function setBook(value) { book = value; }
+
+if (!new URL(import.meta.url).searchParams.has('fixture')) try {
     // Isolate both conditional and legacy protocols. A late external edit must survive.
     const guarded = await browser.newPage();
     guarded.setDefaultTimeout(5000);
     let revision = 'a'.repeat(64), external = { entries: {} }, reads = 0, edits = 0;
+    const guardedBooks = [{ file_id: 'Канон' }];
     await guarded.route('**/api/worldinfo/*', async route => {
         const request = route.request();
-        if (request.url().endsWith('/list')) return route.fulfill({ json: [{ file_id: 'Канон' }], headers: { 'X-World-Info-Conditional-Edit': '1' } });
+        if (request.url().endsWith('/list')) return route.fulfill({ json: guardedBooks, headers: { 'X-World-Info-Conditional-Edit': '1' } });
         if (request.url().endsWith('/get')) {
             if (++reads === 4) await guarded.evaluate(() => { fixture.ctx.chat[0].mes = 'Изменено'; });
             return route.fulfill({ json: external, headers: { 'X-World-Info-Revision': revision } });
@@ -130,6 +135,7 @@ try {
         }
         if (payload.expectedRevision !== (payload.name === 'Канон' ? revision : null)) return route.fulfill({ status: 409, json: {} });
         external = payload.data;
+        if (payload.name !== 'Канон') guardedBooks.push({ file_id: payload.name });
         return route.fulfill({ json: { ok: true } });
     });
     await guarded.goto(fixtureUrl);
@@ -201,9 +207,20 @@ try {
     await privacyButton('Повторить');
     await privacy.waitForFunction(() => fixture.hostCounts === 1);
     await privacyButton('Закрыть');
-    await privacy.evaluate(async () => { fixture.ctx.chatMetadata.integrity = 'next'; await fixture.events.emit('chat_changed'); });
+    await privacy.evaluate(async () => {
+        fixture.ctx.chatMetadata.integrity = 'next';
+        document.body.style.setProperty('--SmartThemeBodyColor', '#222');
+        document.body.style.setProperty('--SmartThemeBlurTintColor', '#fff');
+        await fixture.events.emit('chat_changed');
+    });
     await privacyButton('Persona Weaver');
     assert.equal(await privacy.getByLabel('Скрытые сообщения').isChecked(), false);
+    assert.equal(await privacy.locator('dialog').evaluate(node => getComputedStyle(node).color), 'rgb(225, 228, 235)');
+    await privacy.getByRole('tab', { name: 'Сцены' }).click();
+    await privacy.waitForFunction(() => document.activeElement.id === 'pc-tab-runs');
+    await privacy.keyboard.press('ArrowRight');
+    await privacy.waitForFunction(() => document.activeElement.id === 'pc-tab-history');
+    if (process.env.PERSONA_CANON_SCREENSHOTS) await privacy.locator('dialog').screenshot({ path: join(process.env.PERSONA_CANON_SCREENSHOTS, 'fixed-light.png') });
     await privacy.close();
 
     const draftContext = await browser.newContext();
@@ -821,7 +838,8 @@ try {
     await page.evaluate(() => {
         fixture.ctx.generateRawData = () => {
             fixture.pendingRaw = true;
-            return new Promise((resolve, reject) => fixture.events.on('stopped', () => reject(new Error('cancelled'))));
+            fixture.events.on('stopped', () => { fixture.globalStop = true; });
+            return new Promise(resolve => { fixture.finishRaw = () => resolve({ choices: [{ message: { content: JSON.stringify(fixture.answer) } }] }); });
         };
     });
     await page.getByRole('button', { name: 'Повторить', exact: true }).click();
@@ -834,6 +852,10 @@ try {
     assert.equal(await page.getByRole('button', { name: 'Анализировать', exact: true }).isDisabled(), true);
     await page.getByRole('button', { name: 'Отменить запрос', exact: true }).click();
     await page.getByText('Анализ отменён.', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => Boolean(fixture.globalStop)), false);
+    await page.getByRole('button', { name: 'Повторить', exact: true }).click();
+    await page.getByText('Предыдущий запрос ST ещё завершается.', { exact: false }).waitFor();
+    await page.evaluate(() => fixture.finishRaw());
     assert.equal(await page.locator('.pc-record').count(), successfulRuns, 'Cancelled request does not cover a new scene');
     bookExists = false;
     const previousWrites = writes;
@@ -961,6 +983,7 @@ try {
     await page.waitForFunction(() => fixture.notices.some(notice => notice.level === 'error'));
     await page.waitForFunction(() => document.querySelector('.pc-activity')?.hidden);
     assert.equal(writes, beforeCancelledWrites, 'Explicit automatic cancellation must not write entries');
+    await page.evaluate(() => fixture.resolveAnalysis());
     await page.getByRole('button', { name: 'Готово', exact: true }).click();
     await page.getByRole('tab', { name: 'Сцены', exact: true }).click();
     await page.getByText('Успешных анализов пока нет.', { exact: true }).waitFor();
@@ -1128,6 +1151,13 @@ try {
     await page.getByRole('button', { name: 'Persona Weaver', exact: true }).click();
     const results = page.getByLabel('Результат анализа', { exact: true });
     await results.waitFor();
+    await page.getByText('Привязан другой лорбук.', { exact: false }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Принять и сохранить', exact: true }).count(), 0);
+    await page.evaluate(async () => {
+        fixture.power.persona_description_lorebook = 'Persona Weaver Prepared';
+        await fixture.events.emit('chat_changed');
+    });
+    await page.getByText('Привязан другой лорбук.', { exact: false }).waitFor({ state: 'detached' });
     assert.equal(await results.locator('option').count(), 20, 'Result selector must not grow beyond one page');
     assert.equal(await results.inputValue(), 'pager-44');
     await page.getByRole('button', { name: 'Раньше', exact: true }).click();

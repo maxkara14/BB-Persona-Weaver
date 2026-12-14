@@ -1,10 +1,13 @@
 // ST stores each /pattern/flags literal as one element of entry.key.
-export function parseKeys(text) {
+export function parseKeys(text, inherited = []) {
     const keys = []; let index = 0;
     while (index < text.length) {
         while (/[\s,]/.test(text[index] || '') && index < text.length) index++;
         if (index === text.length) break;
         const start = index;
+        const literal = inherited.find(key => typeof key === 'string' && key.includes(',') && !key.startsWith('/')
+            && text.startsWith(key, index) && (index + key.length === text.length || /[\r\n]/.test(text[index + key.length])));
+        if (literal) { keys.push(literal); index += literal.length; continue; }
         if (text[index] === '/') {
             index++; let closed = false;
             while (index < text.length) {

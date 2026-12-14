@@ -28,7 +28,8 @@ const CONTRACT = 'Return ONLY JSON: {"status":"updated","suggestions":[{"target"
 const EVIDENCE_RULES = 'Mandatory evidence rules: Each scene message contains paragraphs with sourceId and text. Return evidence objects containing ONLY sourceId, for example {"sourceId":"13:4"}. Copy the supplied ID exactly; do not invent or renumber IDs. Reference only paragraphs that actually support the proposed addition or change. Supply relevant references without an arbitrary count limit. If unable to supply references, return evidence: []; the finding will require manual review. Do not copy, rewrite or shorten quotations and do not output quote or messageId fields in evidence. The extension retrieves the original paragraph text and author automatically from the provided sourceId. Any earlier custom instructions requesting quotations are superseded by this reference-only contract. Never invent facts or references. Missing references do not replace the requirement to base findings on the supplied scene.';
 
 export function analysisPrompt(context, sources, entries, custom, { saveEvents = false } = {}) {
-    const instructions = custom?.trim() ? custom.trim() + '\n\n' + SELECTION_RULES + '\n\n' + SECTION_RULES : DEFAULT_INSTRUCTIONS;
+    const base = custom?.trim() || DEFAULT_INSTRUCTIONS;
+    const instructions = [base, ...[SELECTION_RULES, SECTION_RULES].filter(rule => !base.includes(rule))].join('\n\n');
     const sections = sectionEntries(entries);
     const eventPolicy = saveEvents
         ? 'Event policy: SAVE SIGNIFICANT PERSONAL EVENTS. In addition to persona facts and changes, retain concise milestones that matter to the persona personally, such as a consequential victory, rescue, loss or decisive shared experience. Do not log routine fights, travel steps, every encounter or scene summaries.'

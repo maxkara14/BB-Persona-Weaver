@@ -19,7 +19,7 @@ function fixture() {
         },
         apply: async (runId, id) => { run.suggestions.find(item => item.id === id).status = 'applied'; } };
     const host = { settings: () => config, capture: () => context, isGenerating: () => false, getKey: () => '',
-        countTokens: async () => 100, notify: event => notices.push(event) };
+        currentModel: () => 'fixture', countTokens: async () => 100, notify: event => notices.push(event) };
     return { config, notices, run, state, controller, host, auto: new CanonAutomation(controller, host) };
 }
 
