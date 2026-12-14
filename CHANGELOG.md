@@ -4,6 +4,15 @@
 
 ## Русский
 
+### Исправления после аудита — 15 декабря 2026 (без изменения версии)
+
+- Счётчик автоанализа показывает следующий подходящий участок с учётом буфера. Если удалить более раннее сообщение, ожидающий ответ сохранит своё место в очереди. Удалённый ответ не запускает анализ.
+- «Остановить» прекращает ожидание в Weaver. При текущем подключении SillyTavern поздний ответ отбрасывается, а новый запуск через это подключение доступен после завершения предыдущего запроса.
+- Ключ отдельного API привязан к базовому адресу. Для профиля и отдельного API токены по умолчанию оцениваются локально. Подсчёт через SillyTavern можно разрешить в настройках.
+- Weaver перепроверяет сцену и лорбук перед записью. Новые макросы и находки с неоднозначным авторством требуют ручной проверки.
+- В «Истории» видно заполнение журнала. Если результат анализа или сжатия не удалось записать, его можно скачать до перезагрузки страницы.
+- Ускорен пересчёт длинных чатов, улучшена читаемость на светлых темах и навигация по вкладкам с клавиатуры.
+
 ### Исправление автоанализа — 7 декабря 2026 (без изменения версии)
 
 - Автоанализ ставится в очередь после отрисовки ответа. Weaver использует итоговый текст, когда SillyTavern автоматически отделяет блок рассуждений модели.
@@ -99,6 +108,15 @@
 - Защита от применения устаревших результатов после смены чата или изменения исходных сообщений.
 
 ## English
+
+### Post-audit fixes — December 15, 2026 (no version change)
+
+- The automatic analysis counter tracks the next eligible range and respects the buffer. Deleting an earlier message keeps the pending reply in the queue. Deleting the reply itself cancels that trigger.
+- Stop ends the wait in Weaver. With the current SillyTavern connection, Weaver discards late replies and waits for the previous request to finish before accepting another on that connection.
+- A separate API key is tied to its base URL. Profiles and separate APIs now use local token estimates by default. You can opt into SillyTavern token counting in settings.
+- Weaver rechecks the scene and lorebook before saving. New macros and findings with ambiguous authorship require manual review.
+- History shows journal usage. If saving an analysis or compression result fails, download it before reloading the page.
+- Faster coverage checks in long chats, better contrast on light themes and improved keyboard navigation between tabs.
 
 ### Automatic analysis fix — December 7, 2026 (no version change)
 
